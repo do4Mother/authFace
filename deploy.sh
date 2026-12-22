@@ -174,6 +174,7 @@ fi
 echo "Installing binaries..."
 install -Dm755 "$ARTIFACT_DIR/face-auth" "$BIN_DIR/face-auth"
 install -Dm755 "$ARTIFACT_DIR/face-enroll" "$BIN_DIR/face-enroll"
+install -Dm755 wallet/face-wallet "$BIN_DIR/face-wallet"
 
 # ---- Install models ----
 # Staged in a private mktemp directory. A fixed /tmp path can be pre-created by
@@ -416,6 +417,17 @@ if [ -n "$(find "$VAR_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ];
     echo "  sudo rm -rf $VAR_DIR && sudo ./deploy.sh"
 fi
 
+# Can a configured login manager open KWallet with a stored password?
+kwallet_possible() {
+    local service
+    systemd-analyze has-tpm2 &>/dev/null || return 1
+    for service in "${LOGIN_CONFIGURED[@]}"; do
+        ! grep -qE '^[[:space:]]*-?auth[[:space:]].*pam_kwallet5\.so' "$PAM_DIR/$service" \
+            || return 0
+    done
+    return 1
+}
+
 echo ""
 echo "=== Install complete! ==="
 echo ""
@@ -430,8 +442,15 @@ echo ""
 if [ "${#LOGIN_CONFIGURED[@]}" -gt 0 ]; then
     echo "Face login is set up for: ${LOGIN_CONFIGURED[*]}"
     echo "  At the login screen, press Enter with an empty password to scan your face."
-    echo "  Typing a password works as before. KWallet still asks for its password"
-    echo "  after a face login."
+    echo "  Typing a password works as before."
+    if kwallet_possible; then
+        echo "  KWallet asks for its password after a face login, unless you store your"
+        echo "  login password. Once your face is enrolled, you can do that with:"
+        echo "    sudo face-wallet store"
+        echo "  It explains the risks before it asks for the password."
+    else
+        echo "  KWallet still asks for its password after a face login."
+    fi
     echo ""
 fi
 if [ "${#LOGIN_WARNINGS[@]}" -gt 0 ]; then

@@ -67,7 +67,14 @@ Three issues combined into a local privilege escalation on a deployed system.
   no scan. A new PAM module, `pam_authface.so`, runs `face-auth`, and
   `pam/login-manager.sh` adds or removes its block in the login manager's PAM
   file, refusing layouts it does not recognise. `deploy.sh` and `uninstall.sh`
-  handle both. KWallet still asks for its password after a face login.
+  handle both.
+- **KWallet can open after a face login**, if you choose to. `sudo face-wallet
+  store` stores your login password, encrypted with the computer's TPM 2, and the
+  login module passes it on after a face match. Root can recover that password,
+  and so probably can someone who steals a computer without disk encryption; read
+  the README before you use it. Without it KWallet asks for its password as
+  before. `sudo face-wallet remove` undoes it, and `uninstall.sh` always deletes
+  stored passwords. Not yet tested with a real TPM on a real login screen.
 - `face-auth` exits 2 for a setup error or a declined session, and 1 only for a
   finished scan without a match.
 - `deploy.sh` rebuilds when the build in `target/` is older than the sources,

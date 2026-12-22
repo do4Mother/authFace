@@ -197,6 +197,34 @@ pam_unchanged() {
     same "$BOX/pam.before" "$BOX/pam.after"
 }
 
+# store_password <user>... — a face and a stored password, as `face-enroll` and
+# `face-wallet store` leave them, and the leftover of an interrupted store.
+store_password() {
+    local user dir
+    for user in "$@"; do
+        dir="/var/lib/face-auth/$user"
+        mkdir -p "$dir"
+        echo "face of $user" >"$dir/embeddings.bin"
+        echo "password of $user" >"$dir/password.cred"
+        echo "leftover of $user" >"$dir/.password.cred.4711"
+        chmod 0600 "$dir"/* "$dir"/.password.cred.*
+    done
+    chmod -R go= /var/lib/face-auth
+}
+
+# Only the face is left for each user.
+only_faces_left() {
+    local user
+    for user in "$@"; do
+        [ "$(ls -A "/var/lib/face-auth/$user")" = embeddings.bin ] \
+            || fail "left for $user: $(ls -A "/var/lib/face-auth/$user")"
+        [ "$(cat "/var/lib/face-auth/$user/embeddings.bin")" = "face of $user" ] \
+            || fail "the face of $user was changed"
+    done
+}
+
+with_tpm() { touch "$BOX/tpm"; }
+
 edit_block() {
     sed -i "s|^auth .*pam_shells.so|&\nauth required pam_mine.so|" /etc/pam.d/plasmalogin
     grep -q pam_mine /etc/pam.d/plasmalogin || fail "fixture edit failed"
@@ -234,11 +262,12 @@ case_both_login_managers() {
 
 case_no_login_manager() {
     rm /usr/lib/pam.d/plasmalogin
+    with_tpm
     prebuilt_binaries
     prebuilt_module
     deploy
     expect_status 0
-    not_said "plasmalogin|sddm|face login"
+    not_said "plasmalogin|sddm|face login|kwallet|face-wallet"
 }
 
 case_install_twice() {
@@ -505,6 +534,71 @@ case_helper_failure_is_reported() {
     not_said "face login is set up"
 }
 
+case_face_wallet_installed() {
+    installed
+    same /usr/local/bin/face-wallet "$REPO/wallet/face-wallet"
+    [ "$(stat -c '%a %u:%g' /usr/local/bin/face-wallet)" = "755 0:0" ] || fail "wrong mode or owner"
+}
+
+KWALLET_ASKS="KWallet still asks for its password after a face login\\."
+
+case_kwallet_hint() {
+    with_tpm
+    installed
+    said "sudo face-wallet store"
+    not_said "$KWALLET_ASKS"
+    # A face has to be enrolled first.
+    [ "$(grep -n "sudo face-enroll" "$OUT" | cut -d: -f1)" -lt \
+      "$(grep -n "sudo face-wallet store" "$OUT" | cut -d: -f1)" ] || fail "wrong order"
+}
+
+case_kwallet_hint_for_second_login_manager() {
+    with_tpm
+    plasma_fixture | grep -v kwallet >/usr/lib/pam.d/plasmalogin
+    plasma_fixture >/usr/lib/pam.d/sddm
+    installed
+    said "sudo face-wallet store"
+}
+
+case_no_kwallet_hint_without_tpm() {
+    installed
+    said "$KWALLET_ASKS"
+    not_said "face-wallet store"
+}
+
+case_no_kwallet_hint_without_pam_kwallet() {
+    with_tpm
+    plasma_fixture | sed 's/^-auth/#&/' >/usr/lib/pam.d/plasmalogin
+    installed
+    said "$KWALLET_ASKS"
+    not_said "face-wallet store"
+}
+
+# pam_kwallet5 is only in the file of a login manager that was not configured.
+case_no_kwallet_hint_for_skipped_login_manager() {
+    with_tpm
+    { unsupported_fixture; echo "auth optional pam_kwallet5.so"; } >/etc/pam.d/plasmalogin
+    plasma_fixture | grep -v kwallet >/usr/lib/pam.d/sddm
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    has_block sddm
+    said "$KWALLET_ASKS"
+    not_said "face-wallet store"
+}
+
+case_reinstall_keeps_stored_password() {
+    local cred=/var/lib/face-auth/anna/password.cred
+    installed
+    store_password anna
+    cp "$cred" "$BOX/before"
+    deploy
+    expect_status 0
+    same "$cred" "$BOX/before"
+    [ "$(stat -c '%a %u:%g' "$cred")" = "600 0:0" ] || fail "wrong mode or owner"
+}
+
 # ---- uninstall.sh ----
 
 case_uninstall_round_trip() {
@@ -518,6 +612,8 @@ case_uninstall_round_trip() {
     same "$BOX/before" "$BOX/after"
     absent "$MODULE"
     absent /usr/local/bin/face-auth
+    absent /usr/local/bin/face-wallet
+    not_said "stored login password.* removed"
 }
 
 case_uninstall_from_another_directory() {
@@ -635,13 +731,103 @@ case_uninstall_nothing_installed() {
     not_said "was kept"
 }
 
+# None of these users has an account on this system.
+case_uninstall_deletes_stored_passwords() {
+    installed
+    store_password anna ben
+    uninstall
+    expect_status 0
+    only_faces_left anna ben
+    said "stored login passwords.*were removed"
+    said "embeddings.*were preserved"
+}
+
+case_uninstall_deletes_passwords_when_module_is_kept() {
+    installed
+    store_password anna ben
+    edit_block
+    uninstall
+    expect_failure
+    present "$MODULE"
+    only_faces_left anna ben
+}
+
+case_uninstall_purge() {
+    installed
+    store_password anna ben
+    uninstall --purge
+    expect_status 0
+    absent /var/lib/face-auth
+}
+
+case_uninstall_stays_inside_the_store() {
+    installed
+    store_password anna
+    mkdir "$BOX/outside"
+    echo keep | tee "$BOX/outside/password.cred" >"$BOX/outside/.password.cred.1"
+    snapshot "$BOX/outside" >"$BOX/before"
+    ln -s "$BOX/outside" /var/lib/face-auth/linked
+    ln -sf "$BOX/outside/password.cred" /var/lib/face-auth/anna/password.cred
+    uninstall
+    expect_status 0
+    only_faces_left anna
+    snapshot "$BOX/outside" >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+}
+
+# A file that something is mounted on cannot be deleted, even by root.
+undeletable_password() {
+    installed
+    store_password anna ben
+    mount --bind "/var/lib/face-auth/$1/password.cred" "/var/lib/face-auth/$1/password.cred"
+}
+
+case_uninstall_reports_undeletable_password() {
+    undeletable_password anna
+    uninstall
+    expect_failure
+    said "uninstall is not finished"
+    said "^  /var/lib/face-auth/anna/password.cred"
+    not_said "uninstall complete|were removed"
+    present /var/lib/face-auth/anna/password.cred
+    # The rest is still removed.
+    only_faces_left ben
+    absent /usr/local/bin/face-auth
+    absent "$MODULE"
+
+    umount /var/lib/face-auth/anna/password.cred
+    uninstall
+    expect_status 0
+    only_faces_left anna
+}
+
+case_uninstall_purge_reports_undeletable_password() {
+    undeletable_password anna
+    uninstall --purge
+    expect_failure
+    said "uninstall is not finished"
+    said "^  /var/lib/face-auth/anna/password.cred"
+    not_said "uninstall complete|were removed"
+    absent /var/lib/face-auth/ben
+}
+
+case_uninstall_reports_password_and_kept_module() {
+    undeletable_password anna
+    edit_block
+    uninstall
+    expect_failure
+    said "^  /var/lib/face-auth/anna/password.cred"
+    said "$MODULE was kept"
+}
+
 case_uninstall_gui_touches_nothing() {
     installed
+    store_password anna
     trace_helper
-    snapshot /etc/pam.d /usr/local /etc/face-auth.toml >"$BOX/before"
+    snapshot /etc/pam.d /usr/local /etc/face-auth.toml /var/lib/face-auth >"$BOX/before"
     uninstall --gui
     expect_status 0
-    snapshot /etc/pam.d /usr/local /etc/face-auth.toml >"$BOX/after"
+    snapshot /etc/pam.d /usr/local /etc/face-auth.toml /var/lib/face-auth >"$BOX/after"
     same "$BOX/before" "$BOX/after"
     absent "$BOX/helper.log"
 }
@@ -700,7 +886,7 @@ real_system() {
 real_system >"$TOP/real.before"
 
 mkdir "$TOP/repo"
-for item in Cargo.toml Cargo.lock README.md crates config pam selinux deploy.sh uninstall.sh; do
+for item in Cargo.toml Cargo.lock README.md crates config pam selinux wallet deploy.sh uninstall.sh; do
     cp -a "$SOURCE/$item" "$TOP/repo/"
 done
 
@@ -716,11 +902,14 @@ mkdir "$TOP/tools"
 for dir in /usr/bin /bin /usr/sbin /sbin; do
     find "$dir/" -maxdepth 1 ! -type d -exec ln -sf -t "$TOP/tools" {} +
 done
-for tool in cargo rustc podman docker checkmodule semodule_package semodule curl sudo; do
+for tool in cargo rustc podman docker checkmodule semodule_package semodule curl sudo \
+            systemd-analyze; do
     rm -f "${TOP:?}/tools/${tool:?}"
 done
 printf '#!/bin/bash\necho "unexpected download"\nexit 1\n' >"$TOP/tools/curl"
-chmod +x "$TOP/tools/curl"
+# Whether there is a TPM is up to each case, not to this computer.
+printf '#!/bin/bash\n[ "$1" = has-tpm2 ] && [ -e "$BOX/tpm" ]\n' >"$TOP/tools/systemd-analyze"
+chmod +x "$TOP/tools/curl" "$TOP/tools/systemd-analyze"
 
 FAILED=0
 CASES="$(compgen -A function case_)"

@@ -13,6 +13,7 @@ By [Peter Falkingham](https://peterfalkingham.com)
 
 - **Face unlock for sudo, lock screen (GNOME/Sway), and `gdm-password`**
 - **Face login for Plasma Login Manager and SDDM** on Arch-family systems — see [Login managers](#login-managers-plasma-login-manager-and-sddm)
+- **Optional: KWallet opens after a face login** — read the risks in [Opening KWallet after a face login](#opening-kwallet-after-a-face-login) first
 - **~2 seconds** from camera poll to authenticated
 - **Static musl binary** — no dependencies, no runtime
 - **No daemon, no systemd units, no D-Bus**
@@ -51,7 +52,7 @@ is needed**.
 - **Windows Hello–compatible IR camera support** — raw GREY format, no RGB camera needed
 - **Automatic password fallback** — if face auth fails, times out, or no camera, you can still use your password
 - **Static musl binary** (~20 MB, zero runtime dependencies) — copy to any Linux system
-- **No daemon, no systemd, no D-Bus** — PAM starts `face-auth` through `pam_exec.so`, or through the bundled `pam_authface.so` for login managers
+- **No daemon, no systemd, no D-Bus** — PAM starts `face-auth` through `pam_exec.so`, or through the bundled `pam_authface.so` for login managers. Only the optional KWallet unlock uses a systemd tool, `systemd-creds`
 - **Configurable** via `/etc/face-auth.toml`, `~/.config/face-auth.toml`, or environment variables
 - **Built-in capture timeout** (5s default) — camera hang won't lock you out
 - **GTK4 settings GUI** — select IR camera, adjust threshold, preview live feed, enroll, improve matching, and test face recognition
@@ -106,6 +107,9 @@ The GUI is optional and deployed separately (no GTK dependencies bundled with th
 - PAM with `pam_exec.so` (standard on all distros)
 - For Plasma Login Manager and SDDM: an Arch-family PAM layout, where the login
   manager's file includes `system-login`
+- Only to open KWallet after a face login: a TPM 2 chip that is turned on,
+  `systemd-creds` (part of systemd) and `pam_kwallet5` in the login manager's
+  PAM file
 - SELinux (Fedora/Bluefin/Silverblue) — deploy script installs policy automatically
 - `policycoreutils` for SELinux policy compilation (installed by default on Fedora)
 - For the GUI: GTK4 + libadwaita runtime libraries (system-installed, not bundled)
@@ -227,14 +231,14 @@ sudo ./deploy.sh
 | Step | What | Details |
 |------|------|---------|
 | Build | Uses the build in `target/` if it is newer than the sources, otherwise runs `cargo` | Stops if the binaries are missing or outdated and there is no `cargo`. Set `FACE_AUTH_FORCE_BUILD=1` to always rebuild |
-| Binaries | Installs to `/usr/local/bin` | `face-auth` + `face-enroll` |
+| Binaries | Installs to `/usr/local/bin` | `face-auth`, `face-enroll` and `face-wallet` |
 | Detection model | Downloads `version-slim-320.onnx` if missing | From Ultra-Light-Fast-Generic-Face-Detector-1MB upstream |
 | Recog. model | Downloads from InsightFace | `w600k_mbf.onnx` (~13 MB) to `/usr/local/share/face-auth/` |
 | Config | Installs default config | `/etc/face-auth.toml` |
 | PAM | Patches PAM service files | Adds `sufficient` `pam_exec.so quiet` to `sudo`, `gdm-password`, `swaylock` |
 | Login managers | Installs the PAM module and its PAM block | `/usr/local/lib/security/pam_authface.so`; `plasmalogin` and `sddm`, whichever is installed |
 | SELinux | Compiles and loads policy | Allows `xdm_t` to mmap camera for lock-screen auth |
-| Storage | Creates embeddings directory | `/var/lib/face-auth/<user>/`, root-owned, directories `0700`, templates `0600` |
+| Storage | Creates embeddings directory | `/var/lib/face-auth/<user>/`, root-owned, directories `0700`, files `0600`. Existing templates and stored passwords are kept |
 
 GDM lock-screen patching is **distro-aware**:
 - **Fedora/Bluefin/Silverblue** — inserts after `pam_selinux_permit.so`
@@ -269,6 +273,10 @@ sudo ./uninstall.sh --purge
 ```
 
 Restores PAM backups, removes binaries, models, config, SELinux policy, desktop entries, and icons.
+
+Login passwords stored with `face-wallet` are always deleted, for all users, with
+or without `--purge`. If that fails, the script lists the files that are left and
+exits with an error. `--gui` leaves them alone.
 
 The login manager blocks are removed first. If one cannot be removed, or another
 file in `/etc/pam.d` still refers to `pam_authface.so`, the module is kept, the
@@ -393,8 +401,9 @@ was typed. **At the login screen, leave the password empty and press Enter.**
 - **Not yet tested on a real login screen.** The scripts and the module are
   covered by automated tests only. For the first login, keep a root shell open
   on another TTY.
-- **KWallet still asks for its password** after a face login, because there is
-  no typed password to unlock it with. Unlocking it is planned as a separate step.
+- **KWallet asks for its password** after a face login, because there is no typed
+  password to open it with. You can change that: see
+  [Opening KWallet after a face login](#opening-kwallet-after-a-face-login).
 - **Arch-family PAM layouts only.** The file must have exactly one
   `auth include system-login` (or `substack`) line. Anything else is left
   unchanged, with a warning.
@@ -423,6 +432,68 @@ changes are not thrown away. Put your own lines outside the markers.
 If the login manager only has a packaged file in `/usr/lib/pam.d`, the installer
 creates a copy in `/etc/pam.d`, which overrides it. Re-run `sudo ./deploy.sh`
 after login manager updates to pick up changes to the packaged file.
+
+#### Opening KWallet after a face login
+
+This is optional and off until you set it up. authFace can store your login
+password, encrypted with this computer's TPM. After a face login it gives that
+password to KWallet, as if you had typed it.
+
+**Know the risks before you turn it on:**
+
+- **Anyone with root access on this computer can recover your login password.**
+- **Without disk encryption, someone who steals the whole computer probably can
+  too**, by changing the system on its disk. The disk alone, or a copy of it, is
+  not enough.
+- **Whoever passes the face scan also gets your wallet**, with every password in
+  it. The scan has no depth check, so a good print or a mask may fool it.
+
+**What you need:**
+
+- Face login set up for Plasma Login Manager or SDDM.
+- A TPM 2 chip that is turned on. `systemd-analyze has-tpm2` says `yes`.
+- A wallet password that is the same as your login password. If it is different,
+  KWallet keeps asking. You can change it in KWalletManager.
+
+**Set it up:**
+
+```bash
+sudo face-enroll --user $USER   # only if no face is enrolled yet
+sudo face-wallet store          # asks for your login password
+```
+
+| Command | What it does |
+|---|---|
+| `sudo face-wallet store` | Checks your login password and stores it. Replaces an earlier one |
+| `sudo face-wallet status` | Says whether a password is stored and can be opened |
+| `sudo face-wallet remove` | Deletes the stored password. KWallet asks again |
+
+The commands work on the account that ran `sudo`. For another account, add
+`--user NAME`.
+
+**When to run `sudo face-wallet store` again:**
+
+- **After you change your login password.** Give the wallet the same new password
+  too. `status` does not notice this: it only checks that the stored password can
+  be opened, not that it is still the right one.
+- **After you change Secure Boot settings, and after some firmware updates.** The
+  TPM then refuses to open the stored password, and `status` says that it cannot
+  be opened.
+
+The stored password is used only after a face match at the login screen, never
+when you type a password and never for `sudo`. If it cannot be used, the login
+still works, at most 3 seconds later, and KWallet asks for its password. The
+reason is in the system log:
+
+```bash
+journalctl -b | grep "stored password for user"
+# stored password for user <user> not used: <reason>
+```
+
+An outdated password leaves no such line, because only KWallet notices it.
+
+Not yet tested with a real TPM on a real login screen. The automated tests use a
+stand-in for the TPM.
 
 #### Recovery
 
@@ -570,6 +641,10 @@ journalctl -k | grep face-auth | grep denied
 sudo face-auth --verify $USER
 echo $?   # 0 = match, 1 = no match, 2 = error
 
+# KWallet still asks after a face login: is a password stored, and was it used?
+sudo face-wallet status
+journalctl -b | grep "stored password for user"
+
 # Raise the capture timeout (note the _MS suffix)
 FACE_AUTH_CAPTURE_TIMEOUT_MS=10000 sudo face-auth --verify $USER
 
@@ -649,6 +724,10 @@ A user config may only make matching *stricter*. To loosen it, lower
 - **Face templates are root-owned.** `/var/lib/face-auth` is mode `0700`,
   root:root, with templates at `0600`. Whatever can write a template decides
   whose face unlocks that account, so enrolment goes through `sudo`/`pkexec`.
+- **A stored login password is only as safe as root on this computer.** It exists
+  only if you ran `face-wallet store`. It is encrypted with the TPM, in
+  `/var/lib/face-auth/<user>/password.cred` (`0600`, root:root). See
+  [the risks](#opening-kwallet-after-a-face-login).
 - **The PAM path trusts only `/etc/face-auth.toml`.** A user's own config may
   make matching stricter, never looser, and may not redirect the model or
   template paths. `FACE_AUTH_*` environment variables are ignored during
@@ -712,6 +791,8 @@ authFace/
   pam/
     login-manager.sh         # Adds or removes the block for plasmalogin / sddm
     sudo, swaylock, gdm-password  # Reference pam_exec lines
+  wallet/
+    face-wallet              # Stores the login password for KWallet, encrypted with the TPM
   selinux/
     face-auth.te             # SELinux policy source
   extensions/
@@ -721,6 +802,7 @@ authFace/
       install-extension.sh
   tests/
     login-manager-test.sh    # Tests for pam/login-manager.sh
+    face-wallet-test.sh      # Tests for wallet/face-wallet, in a user namespace
     deploy-test.sh           # Tests for deploy.sh and uninstall.sh, in a user namespace
   deploy.sh                  # Core auth installer
   deploy-gui.sh              # Optional GUI installer

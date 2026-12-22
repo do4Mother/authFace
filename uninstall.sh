@@ -31,6 +31,7 @@ BIN_DIR="/usr/local/bin"
 SHARE_DIR="/usr/local/share/face-auth"
 CONFIG_DIR="/etc"
 PAM_DIR="/etc/pam.d"
+VAR_DIR="/var/lib/face-auth"
 MODULE="/usr/local/lib/security/pam_authface.so"
 LOGIN_MANAGER="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pam/login-manager.sh"
 
@@ -114,9 +115,26 @@ if [ "${#KEEP_REASONS[@]}" -eq 0 ]; then
     rm -f "$MODULE"
 fi
 
+# ---- Stored login passwords ----
+#
+# These always go, also without --purge. Looking for the files covers users
+# whose account is gone and what an interrupted `face-wallet store` left.
+
+# stored_passwords <find actions...> — never follows links inside the store.
+stored_passwords() {
+    [ -d "$VAR_DIR" ] || return 0
+    find -P "$VAR_DIR/" -mindepth 2 -maxdepth 2 ! -type d \
+        \( -name password.cred -o -name '.password.cred.*' \) "$@"
+}
+
+echo "Removing stored login passwords..."
+PASSWORDS_LEFT=false
+PASSWORDS_REMOVED="$(stored_passwords -delete -print)" || PASSWORDS_LEFT=true
+
 echo "Removing binaries..."
 rm -f "$BIN_DIR/face-auth"
 rm -f "$BIN_DIR/face-enroll"
+rm -f "$BIN_DIR/face-wallet"
 rm -f "$BIN_DIR/face-auth-gtk"
 
 echo "Removing model and SELinux policy..."
@@ -153,16 +171,35 @@ semodule -r face_auth 2>/dev/null || true
 echo ""
 if [ "$PURGE" = true ]; then
     echo "Removing user embeddings..."
-    rm -rf /var/lib/face-auth/
+    if rm -rf /var/lib/face-auth/; then
+        PASSWORDS_LEFT=false
+    elif [ "$PASSWORDS_LEFT" = false ]; then
+        exit 1
+    fi
 else
     echo "Note: User embeddings in /var/lib/face-auth/ were preserved."
     echo "Remove them manually with: sudo rm -rf /var/lib/face-auth/"
     echo "Or run again with --purge to remove them automatically."
 fi
 
-if [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
+if [ "$PASSWORDS_LEFT" = false ] && [ -n "$PASSWORDS_REMOVED" ]; then
+    echo "The stored login passwords (for KWallet) were removed."
+fi
+
+if [ "$PASSWORDS_LEFT" = true ] || [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
     echo ""
     echo "=== Uninstall is NOT finished ==="
+fi
+
+if [ "$PASSWORDS_LEFT" = true ]; then
+    echo ""
+    echo "Deleting the stored login passwords in $VAR_DIR failed. Files left:"
+    stored_passwords -printf '  %p\n' || true
+    echo "The error is shown above. Delete the files as root, or solve the problem"
+    echo "and run uninstall.sh again with sudo."
+fi
+
+if [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
     echo ""
     if [ -e "$MODULE" ]; then
         echo "$MODULE was kept, because:"
@@ -177,6 +214,9 @@ if [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
     echo "     from that marker to \"# authface-end\". Remove any other line that"
     echo "     mentions $(basename "$MODULE")."
     echo "  2. Run uninstall.sh again, from a complete copy of the repository."
+fi
+
+if [ "$PASSWORDS_LEFT" = true ] || [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
     exit 1
 fi
 

@@ -58,7 +58,8 @@ is used in place of our own TPM code.
 
 ## Design
 
-**Commands.** `sudo face-wallet store|remove|status --user NAME`. `store` asks
+**Commands.** `sudo face-wallet store|remove|status [--user NAME]`, a bash script
+(`wallet/face-wallet`). `--user` defaults to the user who called `sudo`. `store` asks
 for the password without showing it, checks that it is the account's current one,
 and pipes it to `systemd-creds encrypt` with the `host+tpm2` key and PCR 7. It
 states the root and theft limits above before asking.
@@ -72,9 +73,11 @@ sets it as the PAM password, and clears its own copy. Later modules, including
 `pam_kwallet5`, then see it as if typed. Any failure is logged without the
 password and the login goes on.
 
-**Installer.** Installs the command, and mentions it only when `pam_kwallet5` and
-a TPM 2 are present. `uninstall.sh` deletes stored passwords always, not only
-with `--purge`.
+**Installer.** Installs the command, and mentions it only when `pam_kwallet5` is
+in the PAM file of a configured login manager and a TPM 2 is present.
+`uninstall.sh` deletes stored passwords always, not only with `--purge`, and also
+what an interrupted `store` left behind. If that fails, it says so and exits with
+an error. `uninstall.sh --gui` leaves them alone.
 
 ## Testing
 
