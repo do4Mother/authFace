@@ -1,4 +1,5 @@
-//! PAM authentication helper, invoked via `pam_exec.so`.
+//! PAM authentication helper, invoked via `pam_exec.so`. With `--serve`, the
+//! root service behind the KDE lock screen instead: see `serve.rs`.
 //!
 //! Exit 0 authenticates the user. Exit 1 means a completed scan did not match;
 //! exit 2 means a setup error or a declined session, so no verdict on the face
@@ -6,6 +7,9 @@
 //! module in the stack (normally a password prompt). Everything this process
 //! reads from its environment is attacker-influenced except `PAM_USER`, which
 //! `pam_exec` sets from the PAM handle itself.
+
+mod protocol;
+mod serve;
 
 use face_auth_core::{user, FaceAuth, FaceAuthConfig};
 use std::env;
@@ -161,9 +165,12 @@ fn main() {
     if !argv.is_empty() {
         match argv.as_slice() {
             [flag, name] if flag == "--verify" => run_verify(name),
+            // The camera is closed by the time this returns.
+            [flag] if flag == "--serve" => std::process::exit(serve::run()),
             _ => {
                 eprintln!("usage: face-auth            (PAM mode, reads PAM_USER)");
                 eprintln!("       face-auth --verify USER  (test a stored face, requires root)");
+                eprintln!("       face-auth --serve        (lock screen service, started by systemd)");
                 std::process::exit(2);
             }
         }

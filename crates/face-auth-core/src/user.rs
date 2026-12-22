@@ -117,6 +117,21 @@ pub fn current() -> Result<UserInfo> {
     by_uid(unsafe { libc::getuid() })
 }
 
+/// Look up an account by a UID that the kernel vouches for, such as the peer of
+/// a socket. The name is safe to use as a path component.
+pub fn lookup_uid(uid: u32) -> Result<UserInfo> {
+    check_uid_entry(by_uid(uid)?, uid)
+}
+
+/// NSS may answer from a directory server, so its reply is checked too.
+fn check_uid_entry(info: UserInfo, uid: u32) -> Result<UserInfo> {
+    if info.uid != uid {
+        bail!("user lookup mismatch: asked for uid {}, NSS returned {}", uid, info.uid);
+    }
+    validate_username(&info.name)?;
+    Ok(info)
+}
+
 fn by_uid(uid: u32) -> Result<UserInfo> {
     let output = Command::new("getent")
         .arg("passwd")
@@ -198,6 +213,26 @@ mod tests {
         let got = invoking();
         std::env::remove_var("SUDO_UID");
         assert_eq!(got.unwrap().uid, unsafe { libc::getuid() });
+    }
+
+    #[test]
+    fn uid_lookup() {
+        let me = current().expect("current user");
+        let found = lookup_uid(me.uid).unwrap();
+        assert_eq!((found.uid, found.name), (me.uid, me.name));
+        assert!(lookup_uid(4294967294).is_err());
+    }
+
+    #[test]
+    fn uid_lookup_rejects_unusable_entries() {
+        let entry = |name: &str| UserInfo {
+            name: name.to_string(),
+            uid: 1000,
+            home: PathBuf::from("/"),
+        };
+        assert!(check_uid_entry(entry("alice"), 1000).is_ok());
+        assert!(check_uid_entry(entry("alice"), 1001).is_err());
+        assert!(check_uid_entry(entry("../root"), 1000).is_err());
     }
 
     #[test]

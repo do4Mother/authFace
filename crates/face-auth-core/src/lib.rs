@@ -93,6 +93,19 @@ impl FaceAuth {
         duration_ms: u64,
         interval_ms: u64,
     ) -> Result<bool> {
+        let matched = self.authenticate_scan_until(user, duration_ms, interval_ms, &|| false)?;
+        Ok(matched == Some(true))
+    }
+
+    /// Like [`FaceAuth::authenticate_scan`], but gives up with `Ok(None)` once
+    /// `stop` returns true. The camera is closed when this returns.
+    pub fn authenticate_scan_until(
+        &mut self,
+        user: &str,
+        duration_ms: u64,
+        interval_ms: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<bool>> {
         let t0 = Instant::now();
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
@@ -109,14 +122,14 @@ impl FaceAuth {
 
         // Wait out the remainder of the interval without overrunning the window.
         let nap = |deadline: Instant| {
-            let sleep =
-                Duration::from_millis(interval_ms).min(deadline.saturating_duration_since(Instant::now()));
-            if !sleep.is_zero() {
-                std::thread::sleep(sleep);
-            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            pause(Duration::from_millis(interval_ms).min(left), stop);
         };
 
         loop {
+            if stop() {
+                return Ok(None);
+            }
             if Instant::now() >= deadline {
                 // If nothing ever reached the detector, say why: "no match" and
                 // "the illuminator never fired" need very different fixes.
@@ -127,7 +140,7 @@ impl FaceAuth {
                     ),
                     None => tracing::debug!(frames = frame_num, "scan window elapsed without a match"),
                 }
-                return close_window(frames_captured, last_error);
+                return close_window(frames_captured, last_error).map(Some);
             }
 
             frame_num += 1;
@@ -138,6 +151,10 @@ impl FaceAuth {
                     f
                 }
                 Err(e) => {
+                    // The signal behind `stop` also interrupts the camera wait.
+                    if stop() {
+                        return Ok(None);
+                    }
                     consecutive_errors += 1;
                     tracing::warn!(frame = frame_num, error = %e, "capture failed");
                     if consecutive_errors >= 3 {
@@ -170,7 +187,7 @@ impl FaceAuth {
 
             if verify_embedding(&embedding, &store, self.config.threshold())? {
                 tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
-                return Ok(true);
+                return Ok(Some(true));
             }
 
             nap(deadline);
@@ -294,6 +311,19 @@ impl FaceAuth {
     }
 }
 
+/// Sleeps for `duration`, or until shortly after `stop` returns true.
+fn pause(duration: Duration, stop: &dyn Fn() -> bool) {
+    const STEP: Duration = Duration::from_millis(100);
+    let deadline = Instant::now() + duration;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stop() {
+            return;
+        }
+        std::thread::sleep(left.min(STEP));
+    }
+}
+
 /// The verdict once the scan window closes without a match. A camera that
 /// failed and never delivered a frame has not rejected anyone, so that is an
 /// error rather than "no match".
@@ -335,5 +365,17 @@ mod tests {
     #[test]
     fn window_with_no_capture_attempt_is_no_match() {
         assert!(!close_window(0, None).unwrap());
+    }
+
+    #[test]
+    fn pause_lasts_unless_stopped() {
+        let started = Instant::now();
+        pause(Duration::from_millis(150), &|| false);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
+        let started = Instant::now();
+        let stop = || started.elapsed() >= Duration::from_millis(50);
+        pause(Duration::from_secs(5), &stop);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
