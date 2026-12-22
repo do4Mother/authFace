@@ -53,18 +53,39 @@ usage() {
     die 1 "Usage: sudo face-wallet store|remove|status [--user NAME]"
 }
 
+# Once the change starts, an interruption or closed output must not end in an
+# exit status that says it was not made.
+no_way_back() {
+    trap '' HUP INT QUIT PIPE TERM
+}
+
+# changed <message> — the change is made, so nothing here is a failure.
+changed() {
+    # Or a power loss could bring the old state back.
+    sync "$USER_DIR" \
+        || echo "Warning: this may be undone if the computer loses power now." >&2 || true
+    echo "$1" || true
+}
+
 decrypt() {
     systemd-creds decrypt --name="authface-$ACCOUNT" "$1" -
 }
 
 read_password() {
+    # A closed input counts as an empty one.
+    [ -e /dev/fd/0 ] || exec </dev/null
     # bash 5.3 restores the echo itself when read -s is interrupted, but that
     # is not documented, so cleanup does it too.
     if [ -t 0 ]; then
         TERMINAL="$(stty -g)"
     fi
+    # Ctrl-Z is off during the prompt: the shell turns the echo on again when a
+    # command stops, and read does not turn it off when it continues.
+    trap '' TSTP
+    PASSWORD=""
     # Without a final newline read fails, but still sets PASSWORD.
     IFS= read -rsp "Login password for $ACCOUNT: " PASSWORD || true
+    trap - TSTP
     [ -z "$TERMINAL" ] || echo >&2
 }
 
@@ -88,7 +109,7 @@ store() {
     [ -e "$USER_DIR/embeddings.bin" ] \
         || die 1 "No face is enrolled for $ACCOUNT. Run this first: sudo face-enroll --user $ACCOUNT"
 
-    cat <<'NOTICE'
+    cat <<NOTICE
 This stores your login password, encrypted with this computer's TPM, so that
 KWallet can open after a face login.
 
@@ -96,7 +117,7 @@ KWallet can open after a face login.
   - Without disk encryption, someone who steals the whole computer probably can too.
   - After you change your password, run this command again.
 
-To undo: sudo face-wallet remove
+To undo: sudo face-wallet remove$USER_OPTION
 
 NOTICE
     read_password
@@ -113,18 +134,23 @@ NOTICE
         || die 1 "The encrypted password could not be read back. Nothing was changed."
 
     # On disk before the rename, or a power loss could leave an empty file.
-    sync "$NEW_FILE"
-    mv -fT "$NEW_FILE" "$CRED_FILE"
+    sync "$NEW_FILE" || die 1 "The encrypted password could not be saved. Nothing was changed."
+    no_way_back
+    mv -fT "$NEW_FILE" "$CRED_FILE" \
+        || die 1 "The encrypted password could not be saved. Nothing was changed."
     NEW_FILE=""
-    echo "Stored. KWallet can open after the next face login of $ACCOUNT."
+    # From earlier runs that were killed.
+    rm -f "$USER_DIR"/.password.cred.* || true
+    changed "Stored. KWallet can open after the next face login of $ACCOUNT."
 }
 
 remove() {
+    no_way_back
     # Also what a power loss during `store` left behind.
     rm -f "$USER_DIR"/.password.cred.*
     [ -e "$CRED_FILE" ] || die 3 "No password is stored for $ACCOUNT."
     rm "$CRED_FILE"
-    echo "Removed the stored password of $ACCOUNT."
+    changed "Removed the stored password of $ACCOUNT."
 }
 
 status() {
@@ -141,12 +167,14 @@ case "$ACTION" in
     *) usage ;;
 esac
 ACCOUNT="${SUDO_USER:-}"
+USER_OPTION=""
 if [ "$#" -eq 3 ]; then
     [ "$2" = --user ] || usage
     ACCOUNT="$3"
+    USER_OPTION=" --user $ACCOUNT"
 fi
 
-[ "$EUID" -eq 0 ] || die 1 "This needs root. Run: sudo face-wallet $ACTION"
+[ "$EUID" -eq 0 ] || die 1 "This needs root. Run: sudo face-wallet $ACTION$USER_OPTION"
 [ -n "$ACCOUNT" ] || die 1 "Say whose password it is: face-wallet $ACTION --user NAME"
 case "$ACCOUNT" in
     .* | -* | */*) die 1 "$ACCOUNT is not a valid user name." ;;

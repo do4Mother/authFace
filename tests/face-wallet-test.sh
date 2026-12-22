@@ -158,16 +158,23 @@ stored() {
     snapshot >"$BOX/before"
 }
 
-# on_terminal <keys> [more-keys] — run `store` on a terminal and type <keys> at
-# the prompt, then <more-keys> once the encryption hangs. Leaves the terminal
-# settings in $BOX/stty.before and .after.
+# on_terminal <keys> [<command> <more-keys>] — run `store` on a terminal and type
+# <keys> at the prompt, then <more-keys> once <command> succeeds. Leaves the
+# terminal settings in $BOX/stty.before and .after. With JOB_CONTROL=1 the shell
+# continues `store` with `fg` if it is stopped.
 on_terminal() {
     cat >"$BOX/session" <<SESSION
 # Trapped, not ignored, so that Ctrl-C still reaches face-wallet.
 trap : INT QUIT
+tty >'$BOX/tty'
+[ -z '${JOB_CONTROL:-}' ] || set -m
 stty -a >'$BOX/stty.before'
+settings=\$(stty -g)
 SUDO_USER=tester '$WALLET' store
-echo \$? >'$BOX/status'
+code=\$?
+# Interactive shells restore the terminal when a job stops; this one does not.
+[ "\$code" -ne 148 ] || { stty "\$settings"; fg; code=\$?; }
+echo "\$code" >'$BOX/status'
 stty -a >'$BOX/stty.after'
 SESSION
     assert_covered
@@ -180,8 +187,8 @@ SESSION
     wait_for prompted
     printf '%b' "$1" >&4
     if [ -n "${2:-}" ]; then
-        wait_for test -e "$BOX/hanging"
-        printf '%b' "$2" >&4
+        wait_for "$2"
+        printf '%b' "$3" >&4
     fi
     wait_for test -s "$BOX/stty.after"
     exec 4>&-
@@ -198,8 +205,29 @@ wait_for() {
     done
 }
 
-# The prompt is out before the echo is off, hence the pause.
-prompted() { grep -qF "Login password for tester:" "$OUT" && sleep 0.3; }
+# The prompt is out before the echo is off.
+prompted() {
+    grep -qF "Login password for tester:" "$OUT" \
+        && stty -a -F "$(cat "$BOX/tty")" | grep -qE '(^| )-echo( |$)'
+}
+
+encrypting() { [ -e "$BOX/hanging" ]; }
+
+# stub_tool <name> <commands> — run <commands> after the real tool, which sees
+# the same arguments. $STATUS is the tool's exit status.
+stub_tool() {
+    cp "/usr/bin/$1" "$BOX/real-$1"
+    cat >"$BOX/stub-$1" <<STUB
+#!/bin/bash
+BOX='$BOX'
+'$BOX/real-$1' "\$@"
+STATUS=\$?
+$2
+exit "\$STATUS"
+STUB
+    chmod +x "$BOX/stub-$1"
+    mount --bind "$BOX/stub-$1" "/usr/bin/$1"
+}
 
 # ---- store ----
 
@@ -311,6 +339,93 @@ case_encrypted_copy_cannot_be_opened() {
     unchanged
 }
 
+case_store_with_closed_input() {
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run "" SUDO_USER=tester bash -c '"$0" store <&-' "$WALLET"
+    expect_status 1
+    said "not the current password"
+    ! grep -qE "unbound|descriptor" "$OUT" || fail "a shell error is shown"
+    absent "$CRED"
+}
+
+case_signal_once_the_change_is_made() {
+    stub_tool mv 'kill -TERM $PPID'
+    wallet "$PLAIN"$'\n' store
+    expect_status 0
+    holds tester "$PLAIN"
+    stub_tool rm 'kill -TERM $PPID'
+    wallet "" remove
+    expect_status 0
+    absent "$CRED"
+}
+
+case_output_closed_once_the_change_is_made() {
+    # The reader leaves after the notice, before the last message.
+    stub_tool mv 'sleep 0.5'
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run "$PLAIN"$'\n' SUDO_USER=tester BOX="$BOX" bash -c \
+        '{ "$0" store; echo $? >"$BOX/status"; } | grep -m1 "To undo"' "$WALLET"
+    STATUS="$(cat "$BOX/status")"
+    expect_status 0
+    holds tester "$PLAIN"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run "" SUDO_USER=tester bash -c '"$0" remove >/dev/full' "$WALLET"
+    expect_status 0
+    absent "$CRED"
+}
+
+case_changes_are_synced() {
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub_tool sync 'echo "$1:" $(ls -A /var/lib/face-auth/tester) >>"$BOX/synced"
+[ ! -e "$BOX/sync-fails" ] || [ ! -d "$1" ] || STATUS=1'
+    echo partial >"$STORE/tester/.password.cred.123"
+    wallet "$PLAIN"$'\n' store
+    expect_status 0
+    [ "$(tail -n1 "$BOX/synced")" = "$STORE/tester: embeddings.bin password.cred" ] \
+        || fail "last sync after store: $(tail -n1 "$BOX/synced")"
+    wallet "" remove
+    expect_status 0
+    [ "$(tail -n1 "$BOX/synced")" = "$STORE/tester: embeddings.bin" ] \
+        || fail "last sync after remove: $(tail -n1 "$BOX/synced")"
+
+    # The change is made all the same, so this is only a warning.
+    touch "$BOX/sync-fails"
+    wallet "$PLAIN"$'\n' store
+    expect_status 0
+    said "Warning"
+    holds tester "$PLAIN"
+}
+
+case_store_clears_leftovers() {
+    echo partial >"$STORE/tester/.password.cred.123"
+    touch "$BOX/encrypt-fails"
+    wallet "$PLAIN"$'\n' store
+    expect_status 1
+    rm "$BOX/encrypt-fails"
+    wallet "$PLAIN"$'\n' store
+    expect_status 0
+    [ "$(ls -A "$STORE/tester")" = "embeddings.bin
+password.cred" ] || fail "unexpected files: $(ls -A "$STORE/tester")"
+}
+
+case_temporary_file_taken_away() {
+    # What a concurrent `store` that finishes first does.
+    stored
+    # shellcheck disable=SC2016 # expanded by the stub
+    stub_tool sync '[ -d "$1" ] || rm -f "$1"'
+    wallet "$PLAIN"$'\n' store
+    expect_status 1
+    said "Nothing was changed."
+    unchanged
+}
+
+case_undo_line() {
+    wallet "$PLAIN"$'\n' store
+    grep -qxF "To undo: sudo face-wallet remove" "$OUT" || fail "wrong undo line"
+    wallet "$ODD"$'\n' store --user odd
+    grep -qxF "To undo: sudo face-wallet remove --user odd" "$OUT" || fail "wrong undo line"
+}
+
 case_store_without_a_face() {
     wallet "$PLAIN"$'\n' store --user faceless
     expect_status 1
@@ -344,10 +459,20 @@ case_ctrl_backslash_at_the_prompt() {
     same "$BOX/stty.before" "$BOX/stty.after"
 }
 
+case_ctrl_z_at_the_prompt() {
+    # Enough for a stopped `store` to be continued by the shell.
+    paused() { sleep 1; }
+    JOB_CONTROL=1 on_terminal '\032' paused "$PLAIN\n"
+    expect_status 0
+    holds tester "$PLAIN"
+    no_leak "$PLAIN"
+    same "$BOX/stty.before" "$BOX/stty.after"
+}
+
 case_ctrl_c_while_encrypting() {
     stored
     touch "$BOX/encrypt-hangs"
-    on_terminal "$PLAIN\n" '\003'
+    on_terminal "$PLAIN\n" encrypting '\003'
     expect_status 1
     unchanged
     same "$BOX/stty.before" "$BOX/stty.after"
@@ -399,6 +524,7 @@ case_refusals() {
     done
     # A user ID is not a name, though getent finds the account by it.
     wallet "$PLAIN"$'\n' store --user 1000
+    expect_status 1
     said "no user named 1000"
     wallet "$PLAIN"$'\n' store --user ""
     expect_status 1
