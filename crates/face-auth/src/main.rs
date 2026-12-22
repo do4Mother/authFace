@@ -1,6 +1,8 @@
 //! PAM authentication helper, invoked via `pam_exec.so`.
 //!
-//! Exit 0 authenticates the user; any other status falls through to the next
+//! Exit 0 authenticates the user. Exit 1 means a completed scan did not match;
+//! exit 2 means a setup error or a declined session, so no verdict on the face
+//! was reached. `pam_exec` treats both as failure and falls through to the next
 //! module in the stack (normally a password prompt). Everything this process
 //! reads from its environment is attacker-influenced except `PAM_USER`, which
 //! `pam_exec` sets from the PAM handle itself.
@@ -73,12 +75,19 @@ fn reject_remote_session() -> Result<(), String> {
     }
 }
 
-/// A routine authentication outcome: no match, or a session this tool declines
-/// to handle. Logged below the default level, because `pam_exec` relays our
-/// stderr to the terminal and this would otherwise print on every failed sudo.
+/// A completed scan with no match: the only PAM-mode outcome that exits 1.
+/// Logged below the default level, because `pam_exec` relays our stderr to the
+/// terminal and this would otherwise print on every failed sudo.
 fn fail_auth(msg: &str) -> ! {
     tracing::info!("{msg}");
     std::process::exit(1)
+}
+
+/// A session this tool declines to handle. As routine as a failed match, so
+/// logged at the same level, but exits 2 because no face was examined.
+fn decline(msg: &str) -> ! {
+    tracing::info!("{msg}");
+    std::process::exit(2)
 }
 
 /// A misconfiguration: PAM did not supply a user, the config is broken, a model
@@ -86,11 +95,11 @@ fn fail_auth(msg: &str) -> ! {
 /// if silent — an admin has to be able to see them without setting RUST_LOG.
 fn fail_setup(msg: &str) -> ! {
     tracing::error!("{msg}");
-    std::process::exit(1)
+    std::process::exit(2)
 }
 
 /// Interactive verification against a stored template. Prints a human-readable
-/// result and exits 0 on a match, 1 otherwise.
+/// result and exits 0 on a match, 1 on no match, 2 if it could not scan.
 fn run_verify(name: &str) -> ! {
     if unsafe { libc::geteuid() } != 0 {
         eprintln!("--verify reads root-owned templates; re-run with sudo or pkexec");
@@ -177,7 +186,7 @@ fn main() {
     };
 
     if let Err(reason) = reject_remote_session() {
-        fail_auth(&format!("refusing face authentication for {reason}"));
+        decline(&format!("refusing face authentication for {reason}"));
     }
 
     // System config only, plus a strictly-narrowing overlay from the user.
