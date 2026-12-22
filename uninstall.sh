@@ -31,6 +31,8 @@ BIN_DIR="/usr/local/bin"
 SHARE_DIR="/usr/local/share/face-auth"
 CONFIG_DIR="/etc"
 PAM_DIR="/etc/pam.d"
+MODULE="/usr/local/lib/security/pam_authface.so"
+LOGIN_MANAGER="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pam/login-manager.sh"
 
 if [ "$USR_WRITABLE" = true ]; then
     ICON_DIR="/usr/share/icons/hicolor/scalable/apps"
@@ -59,6 +61,47 @@ if [ "$GUI_ONLY" = true ]; then
     echo ""
     echo "GUI uninstall complete!"
     exit 0
+fi
+
+# ---- Login managers ----
+#
+# The PAM files are cleaned before anything is deleted, and the module is only
+# deleted once nothing in /etc/pam.d mentions it.
+
+# Files in /etc/pam.d that mention the module, through symlinks too. A file
+# that cannot be read counts as one that does.
+module_references() {
+    local file status
+    [ -d "$PAM_DIR" ] || return 0
+    find -L "$PAM_DIR" -type f -print0 | while IFS= read -r -d '' file; do
+        status=0
+        grep -qF "$(basename "$MODULE")" "$file" || status=$?
+        [ "$status" -eq 1 ] || echo "$file"
+    done
+}
+
+KEEP_REASONS=()
+if [ -f "$LOGIN_MANAGER" ]; then
+    echo "Removing face login from the login managers..."
+    for service in plasmalogin sddm; do
+        status=0
+        output="$(bash "$LOGIN_MANAGER" remove "$service" 2>&1)" || status=$?
+        # 3: nothing to remove.
+        [ "$status" -ne 3 ] || continue
+        [ -z "$output" ] || echo "$output"
+        [ "$status" -eq 0 ] \
+            || KEEP_REASONS+=("the authFace block could not be removed from $PAM_DIR/$service")
+    done
+elif [ -e "$MODULE" ] || [ -n "$(module_references)" ]; then
+    KEEP_REASONS+=("$LOGIN_MANAGER is missing, so the login managers were not cleaned up")
+fi
+
+while IFS= read -r file; do
+    [ -z "$file" ] || KEEP_REASONS+=("$file still refers to it")
+done <<<"$(module_references)"
+
+if [ "${#KEEP_REASONS[@]}" -eq 0 ]; then
+    rm -f "$MODULE"
 fi
 
 echo "Removing binaries..."
@@ -101,10 +144,35 @@ echo ""
 if [ "$PURGE" = true ]; then
     echo "Removing user embeddings..."
     rm -rf /var/lib/face-auth/
-    echo "Uninstall complete (including user embeddings)."
 else
-    echo "Uninstall complete!"
     echo "Note: User embeddings in /var/lib/face-auth/ were preserved."
     echo "Remove them manually with: sudo rm -rf /var/lib/face-auth/"
     echo "Or run again with --purge to remove them automatically."
+fi
+
+if [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
+    echo ""
+    echo "=== Uninstall is NOT finished ==="
+    echo ""
+    if [ -e "$MODULE" ]; then
+        echo "$MODULE was kept, because:"
+    else
+        echo "$MODULE is not installed, but:"
+    fi
+    printf '  - %s\n' "${KEEP_REASONS[@]}"
+    echo ""
+    echo "Password login is unchanged. To finish:"
+    echo "  1. In each PAM file named above, put back the line quoted after"
+    echo "     \"original:\" in the \"# authface-begin\" marker, and delete everything"
+    echo "     from that marker to \"# authface-end\". Remove any other line that"
+    echo "     mentions $(basename "$MODULE")."
+    echo "  2. Run uninstall.sh again, from a complete copy of the repository."
+    exit 1
+fi
+
+echo ""
+if [ "$PURGE" = true ]; then
+    echo "Uninstall complete (including user embeddings)."
+else
+    echo "Uninstall complete!"
 fi

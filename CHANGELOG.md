@@ -62,6 +62,16 @@ Three issues combined into a local privilege escalation on a deployed system.
 
 ### Added
 
+- **Face login for Plasma Login Manager and SDDM** on Arch-family systems. Press
+  Enter on an empty password to scan; a typed password is checked at once, with
+  no scan. A new PAM module, `pam_authface.so`, runs `face-auth`, and
+  `pam/login-manager.sh` adds or removes its block in the login manager's PAM
+  file, refusing layouts it does not recognise. `deploy.sh` and `uninstall.sh`
+  handle both. KWallet still asks for its password after a face login.
+- `face-auth` exits 2 for a setup error or a declined session, and 1 only for a
+  finished scan without a match.
+- `deploy.sh` rebuilds when the build in `target/` is older than the sources,
+  so an upgrade no longer installs the previous binaries.
 - `face-auth --verify USER` — verify a stored face without going through PAM
   (requires root). Used by the GUI's Test button.
 - GUI Enroll / Improve / Test run through `pkexec`, so enrolment against a
@@ -77,6 +87,12 @@ Three issues combined into a local privilege escalation on a deployed system.
 
 ### Fixed
 
+- **IR cameras with long names were not detected.** V4L2 cuts names off at 31
+  characters, so "Integrated Camera: Integrated IR" arrives as "...Integrated I"
+  and did not match. A name of exactly that length may now end in the start of
+  "IR" or "infrared"; the device must still open as GREY.
+- **A dead camera was reported as a rejected face.** A scan that never received
+  a frame ended as "no match"; it is now a setup error.
 - **The lock-screen indicator never appeared.** The extension tested
   `Main.sessionMode.currentMode === 'lock'`, but GNOME has no such mode — the
   shield is `lock-screen` and the unlock prompt is `unlock-dialog`. It also

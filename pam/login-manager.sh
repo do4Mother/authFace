@@ -52,6 +52,8 @@ usage() {
 }
 
 # What goes between the markers, both to write it and to recognise it.
+# If this ever changes, also recognise the old body in strip_block, or upgrades
+# will be refused as edited.
 block_body() {
     cat <<'BLOCK'
 auth        requisite   pam_nologin.so

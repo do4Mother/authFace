@@ -1,0 +1,631 @@
+#!/bin/bash
+# Tests for deploy.sh and uninstall.sh. Both scripts use fixed paths and need
+# root, so every case runs in its own unprivileged user and mount namespace,
+# with scratch directories mounted over /etc, /usr/local, /usr/share, /var/lib
+# and /usr/lib/pam.d. Nothing reaches the real system, and no root is needed.
+set -euo pipefail
+
+MODULE=/usr/local/lib/security/pam_authface.so
+MUSL_DIR=target/x86_64-unknown-linux-musl/release
+HOST_SO=target/release/libpam_authface.so
+COVERED="/etc /etc/pam.d /usr/local /usr/share /var/lib /usr/lib/pam.d"
+
+# Sources are dated 1 January, so an artifact from the 2nd is current and a
+# source from the 3rd makes it stale.
+CURRENT="2026-01-02"
+NEWER="2026-01-03"
+
+# ---- Fixtures ----
+
+plasma_fixture() {
+    cat <<'PAM'
+#%PAM-1.0
+
+auth        include     system-login
+-auth       optional    pam_kwallet5.so
+
+account     include     system-login
+password    include     system-login
+session     include     system-login
+-session    optional    pam_kwallet5.so         auto_start
+PAM
+}
+
+unsupported_fixture() {
+    printf '#%%PAM-1.0\nauth required pam_unix.so\naccount required pam_unix.so\n'
+}
+
+simple_fixture() {
+    printf '#%%PAM-1.0\nauth\t\tinclude\t\tsystem-auth\naccount\t\tinclude\t\tsystem-auth\n'
+}
+
+# ---- Inside the namespace ----
+
+cover() {
+    mkdir -p "$BOX"/{etc,etc.work,share,share.work,pam.d,local/bin,local/lib,varlib,vendor,home}
+    mkdir -p "$BOX/local/share/face-auth"
+    # Models already in place, so nothing is downloaded.
+    echo stub >"$BOX/local/share/face-auth/w600k_mbf.onnx"
+    echo stub >"$BOX/local/share/face-auth/version-slim-320.onnx"
+
+    mount -t overlay overlay -o "userxattr,lowerdir=/etc,upperdir=$BOX/etc,workdir=$BOX/etc.work" /etc
+    mount -t overlay overlay -o "userxattr,lowerdir=/usr/share,upperdir=$BOX/share,workdir=$BOX/share.work" /usr/share
+    mount --bind "$BOX/pam.d" /etc/pam.d
+    mount --bind "$BOX/local" /usr/local
+    mount --bind "$BOX/varlib" /var/lib
+    mount --bind "$BOX/vendor" /usr/lib/pam.d
+}
+
+# The scripts under test must never see a real system directory. Each path has
+# to be a mount point, and a write to it has to land in the scratch directory.
+assert_covered() {
+    local pair dir backing
+    for pair in /etc:etc /etc/pam.d:pam.d /usr/local:local /usr/share:share \
+                /var/lib:varlib /usr/lib/pam.d:vendor; do
+        dir="${pair%%:*}" backing="$BOX/${pair#*:}"
+        mountpoint -q "$dir" || { echo "ABORT: $dir is not covered"; exit 99; }
+        touch "$dir/.authface-test"
+        [ -e "$backing/.authface-test" ] || { echo "ABORT: $dir is not the scratch copy"; exit 99; }
+        rm "${dir:?}/.authface-test"
+    done
+}
+
+# run <directory> <script> [args...] — sets STATUS, output in $OUT.
+run() {
+    local dir="$1"
+    shift
+    assert_covered
+    STATUS=0
+    # shellcheck disable=SC2086 # EXTRA_ENV is a list of assignments
+    (cd "$dir" && env -i HOME="$BOX/home" USER=tester PATH="$BOX/bin:$TOP/tools" \
+        TMPDIR="$BOX" BOX="$BOX" TOP="$TOP" ${EXTRA_ENV:-} bash "$@") >"$OUT" 2>&1 || STATUS=$?
+}
+
+deploy() { run "$REPO" ./deploy.sh; }
+uninstall() { run "$REPO" ./uninstall.sh "$@"; }
+
+fail() {
+    echo "  $1"
+    echo "  --- exit ${STATUS:-?}, last output:"
+    sed 's/^/  | /' "$OUT" 2>/dev/null || true
+    exit 1
+}
+
+expect_status() { [ "$STATUS" -eq "$1" ] || fail "expected exit $1"; }
+expect_failure() { [ "$STATUS" -ne 0 ] || fail "expected a non-zero exit"; }
+said() { grep -qiE -- "$1" "$OUT" || fail "output does not match: $1"; }
+not_said() { ! grep -qiE -- "$1" "$OUT" || fail "output should not match: $1"; }
+said_times() { [ "$(grep -ciE -- "$1" "$OUT")" -ge "$2" ] || fail "expected $2 lines matching: $1"; }
+present() { [ -e "$1" ] || fail "$1 is missing"; }
+absent() { [ ! -e "$1" ] || fail "$1 should not exist"; }
+same() { cmp -s "$1" "$2" || fail "$1 differs from $2"; }
+has_block() { grep -qF "$MODULE" "/etc/pam.d/$1" 2>/dev/null || fail "no authFace block in $1"; }
+no_block() { ! grep -qF "$MODULE" "/etc/pam.d/$1" 2>/dev/null || fail "authFace block in $1"; }
+
+# Names, modes, owners and contents; not timestamps.
+snapshot() {
+    find "$@" -printf '%p %y %m %U:%G %l\n' | sort
+    find "$@" -type f -exec sha256sum {} + | sort -k2
+}
+
+prebuilt_binaries() {
+    mkdir -p "$REPO/$MUSL_DIR"
+    echo "prebuilt face-auth" >"$REPO/$MUSL_DIR/face-auth"
+    echo "prebuilt face-enroll" >"$REPO/$MUSL_DIR/face-enroll"
+    touch -d "$CURRENT" "$REPO/$MUSL_DIR"/face-*
+}
+
+prebuilt_module() {
+    mkdir -p "$REPO/target/release"
+    cp "$TOP/module.so" "$REPO/$HOST_SO"
+    touch -d "$CURRENT" "$REPO/$HOST_SO"
+}
+
+change_source() { touch -d "$NEWER" "$REPO/crates/face-auth-core/src/lib.rs"; }
+
+# A cargo that records its arguments. The musl target is often not installed,
+# so the binaries are stubs; the module is the real one, built beforehand.
+with_cargo() {
+    cat >"$BOX/bin/cargo" <<'CARGO'
+#!/bin/bash
+echo "$*" >>"$BOX/cargo.log"
+case "$*" in
+    *musl*)
+        mkdir -p target/x86_64-unknown-linux-musl/release
+        for bin in face-auth face-enroll; do
+            echo "rebuilt $bin" >"target/x86_64-unknown-linux-musl/release/$bin"
+        done ;;
+    *pam-authface*)
+        [ ! -e "$BOX/module-build-fails" ] || exit 101
+        mkdir -p target/release
+        cp "$TOP/module.so" target/release/libpam_authface.so ;;
+esac
+CARGO
+    chmod +x "$BOX/bin/cargo"
+}
+
+# Records what is installed each time login-manager.sh is called.
+trace_helper() {
+    mv "$REPO/pam/login-manager.sh" "$REPO/pam/real.sh"
+    cat >"$REPO/pam/login-manager.sh" <<'TRACE'
+#!/bin/bash
+module=no binary=no
+[ ! -e /usr/local/lib/security/pam_authface.so ] || module=yes
+[ ! -e /usr/local/bin/face-auth ] || binary=yes
+echo "$1 $2 module=$module binary=$binary" >>"$BOX/helper.log"
+exec bash "$(dirname "$0")/real.sh" "$@"
+TRACE
+}
+
+MUSL_BUILD="build --release --target x86_64-unknown-linux-musl -p face-auth -p face-enroll"
+MODULE_BUILD="build --release -p pam-authface"
+
+expect_cargo() {
+    [ "$(cat "$BOX/cargo.log" 2>/dev/null)" = "$1" ] \
+        || fail "cargo was called with: $(cat "$BOX/cargo.log" 2>/dev/null)"
+}
+
+# A finished install, to start from.
+installed() {
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    has_block plasmalogin
+}
+
+edit_block() {
+    sed -i "s|^auth .*pam_shells.so|&\nauth required pam_mine.so|" /etc/pam.d/plasmalogin
+    grep -q pam_mine /etc/pam.d/plasmalogin || fail "fixture edit failed"
+}
+
+# ---- deploy.sh ----
+
+case_fresh_install() {
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    same "$MODULE" "$TOP/module.so"
+    [ "$(stat -c '%a %u:%g' "$MODULE")" = "755 0:0" ] || fail "wrong mode or owner"
+    [ "$(ls -A /usr/local/lib/security)" = pam_authface.so ] || fail "temporary file left behind"
+    has_block plasmalogin
+    absent /etc/pam.d/sddm
+    said "face login.*plasmalogin"
+    said "empty password"
+    not_said "sddm"
+    not_said "warning: .*plasmalogin"
+    grep -q "pam_exec.so quiet" /etc/pam.d/sudo || fail "sudo was not configured"
+}
+
+case_both_login_managers() {
+    plasma_fixture >/etc/pam.d/sddm
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    has_block plasmalogin
+    has_block sddm
+    said "face login.*plasmalogin.*sddm"
+}
+
+case_no_login_manager() {
+    rm /usr/lib/pam.d/plasmalogin
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    not_said "plasmalogin|sddm|face login"
+}
+
+case_install_twice() {
+    installed
+    snapshot /etc/pam.d /usr/local >"$BOX/first"
+    deploy
+    expect_status 0
+    snapshot /etc/pam.d /usr/local >"$BOX/second"
+    same "$BOX/first" "$BOX/second"
+}
+
+case_builds_when_nothing_prebuilt() {
+    with_cargo
+    deploy
+    expect_status 0
+    expect_cargo "$MUSL_BUILD
+$MODULE_BUILD"
+    same "$MODULE" "$TOP/module.so"
+    has_block plasmalogin
+}
+
+case_module_installed_before_pam() {
+    trace_helper
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    [ "$(cat "$BOX/helper.log")" = "install plasmalogin module=yes binary=yes
+install sddm module=yes binary=yes" ] || fail "order: $(cat "$BOX/helper.log")"
+}
+
+case_upgrade_replaces_module_by_rename() {
+    installed
+    exec 3<"$MODULE"
+    echo "new module" >"$REPO/$HOST_SO"
+    deploy
+    expect_status 0
+    same "$MODULE" "$REPO/$HOST_SO"
+    cmp -s - "$TOP/module.so" <&3 || fail "the old module was overwritten in place"
+}
+
+case_no_module_no_cargo() {
+    prebuilt_binaries
+    deploy
+    expect_status 0
+    said_times "warning.*login manager" 2
+    not_said "face login is set up"
+    absent "$MODULE"
+    absent /etc/pam.d/plasmalogin
+    present /usr/local/bin/face-auth
+    grep -q "pam_exec.so quiet" /etc/pam.d/sudo || fail "sudo was not configured"
+}
+
+case_skip_keeps_working_setup() {
+    installed
+    snapshot /etc/pam.d /usr/local/lib >"$BOX/before"
+    rm "${REPO:?}/${HOST_SO:?}"
+    deploy
+    expect_status 0
+    snapshot /etc/pam.d /usr/local/lib >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+}
+
+case_skip_removes_block_without_module() {
+    installed
+    rm "${MODULE:?}" "${REPO:?}/${HOST_SO:?}"
+    deploy
+    expect_status 0
+    no_block plasmalogin
+    said "warning.*login manager"
+}
+
+case_module_build_failure_is_not_fatal() {
+    with_cargo
+    touch "$BOX/module-build-fails"
+    prebuilt_binaries
+    # An old module must not be used instead.
+    prebuilt_module
+    touch -d "2025-12-01" "$REPO/$HOST_SO"
+    deploy
+    expect_status 0
+    said_times "warning.*login manager" 2
+    absent "$MODULE"
+    absent /etc/pam.d/plasmalogin
+}
+
+case_module_install_failure_is_not_fatal() {
+    prebuilt_binaries
+    prebuilt_module
+    echo "not a directory" >/usr/local/lib/security
+    deploy
+    expect_status 0
+    said_times "warning.*login manager" 2
+    absent /etc/pam.d/plasmalogin
+}
+
+case_stale_artifacts_are_rebuilt() {
+    with_cargo
+    prebuilt_binaries
+    prebuilt_module
+    change_source
+    deploy
+    expect_status 0
+    expect_cargo "$MUSL_BUILD
+$MODULE_BUILD"
+    grep -q rebuilt /usr/local/bin/face-auth || fail "the old face-auth was installed"
+}
+
+case_one_stale_binary_is_enough() {
+    with_cargo
+    prebuilt_binaries
+    prebuilt_module
+    touch -d "2025-12-01" "$REPO/$MUSL_DIR/face-enroll"
+    deploy
+    expect_status 0
+    expect_cargo "$MUSL_BUILD"
+}
+
+case_stale_module_alone_is_rebuilt() {
+    with_cargo
+    prebuilt_binaries
+    prebuilt_module
+    touch -d "2025-12-01" "$REPO/$HOST_SO"
+    deploy
+    expect_status 0
+    expect_cargo "$MODULE_BUILD"
+}
+
+case_current_artifacts_are_kept() {
+    with_cargo
+    prebuilt_binaries
+    prebuilt_module
+    touch -d "$NEWER" "$REPO/README.md"
+    deploy
+    expect_status 0
+    absent "$BOX/cargo.log"
+}
+
+case_force_build() {
+    with_cargo
+    prebuilt_binaries
+    prebuilt_module
+    EXTRA_ENV="FACE_AUTH_FORCE_BUILD=1" deploy
+    expect_status 0
+    expect_cargo "$MUSL_BUILD
+$MODULE_BUILD"
+}
+
+case_stale_binaries_no_cargo() {
+    prebuilt_binaries
+    prebuilt_module
+    change_source
+    snapshot /etc/pam.d /usr/local >"$BOX/before"
+    deploy
+    expect_failure
+    said "older than the sources"
+    said "pacman -S --needed rust rust-musl musl"
+    snapshot /etc/pam.d /usr/local >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+}
+
+case_stale_module_no_cargo() {
+    prebuilt_binaries
+    prebuilt_module
+    touch -d "2025-12-01" "$REPO/$HOST_SO"
+    deploy
+    expect_status 0
+    said "older than the sources"
+    said_times "warning.*login manager" 2
+    absent "$MODULE"
+    absent /etc/pam.d/plasmalogin
+}
+
+case_unsupported_layout() {
+    unsupported_fixture | tee /etc/pam.d/plasmalogin >"$BOX/before"
+    plasma_fixture >/usr/lib/pam.d/sddm
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    same /etc/pam.d/plasmalogin "$BOX/before"
+    has_block sddm
+    said_times "warning:.*plasmalogin.*password login is unchanged" 2
+    not_said "face login is set up.*plasmalogin"
+    said "face login.*sddm"
+}
+
+case_helper_failure_is_reported() {
+    printf '#!/bin/bash\necho broken >&2\nexit 1\n' >"$REPO/pam/login-manager.sh"
+    prebuilt_binaries
+    prebuilt_module
+    deploy
+    expect_status 0
+    said_times "warning:.*plasmalogin.*password login is unchanged" 2
+    said_times "warning:.*sddm.*password login is unchanged" 2
+    not_said "face login is set up"
+}
+
+# ---- uninstall.sh ----
+
+case_uninstall_round_trip() {
+    plasma_fixture >/etc/pam.d/sddm
+    snapshot /etc/pam.d >"$BOX/before"
+    installed
+    has_block sddm
+    uninstall
+    expect_status 0
+    snapshot /etc/pam.d >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+    absent "$MODULE"
+    absent /usr/local/bin/face-auth
+}
+
+case_uninstall_from_another_directory() {
+    installed
+    mkdir "$BOX/elsewhere"
+    run "$BOX/elsewhere" "$REPO/uninstall.sh"
+    expect_status 0
+    absent "$MODULE"
+    absent /etc/pam.d/plasmalogin
+}
+
+case_uninstall_pam_before_files() {
+    installed
+    trace_helper
+    uninstall
+    expect_status 0
+    [ "$(cat "$BOX/helper.log")" = "remove plasmalogin module=yes binary=yes
+remove sddm module=yes binary=yes" ] || fail "order: $(cat "$BOX/helper.log")"
+}
+
+case_uninstall_edited_block() {
+    installed
+    edit_block
+    cp /etc/pam.d/plasmalogin "$BOX/before"
+    uninstall
+    expect_failure
+    present "$MODULE"
+    same /etc/pam.d/plasmalogin "$BOX/before"
+    said "$MODULE was kept"
+    said "plasmalogin"
+    said "authface-begin"
+    not_said "uninstall complete"
+    # The rest is still removed.
+    absent /usr/local/bin/face-auth
+    absent /usr/local/share/face-auth
+    absent /etc/face-auth.toml
+    ! grep -q face-auth /etc/pam.d/sudo || fail "sudo was not restored"
+
+    # Once the edit is undone, a second run finishes the job.
+    sed -i /pam_mine/d /etc/pam.d/plasmalogin
+    uninstall
+    expect_status 0
+    absent "$MODULE"
+    absent /etc/pam.d/plasmalogin
+}
+
+case_uninstall_helper_missing() {
+    installed
+    rm "${REPO:?}/pam/login-manager.sh"
+    uninstall
+    expect_failure
+    present "$MODULE"
+    has_block plasmalogin
+    said "$MODULE was kept"
+    absent /usr/local/bin/face-auth
+}
+
+case_uninstall_other_reference() {
+    installed
+    echo "auth sufficient $MODULE" >/etc/pam.d/mylocker
+    uninstall
+    expect_failure
+    present "$MODULE"
+    said "/etc/pam.d/mylocker"
+    absent /etc/pam.d/plasmalogin
+}
+
+case_uninstall_symlinked_reference() {
+    installed
+    echo "auth sufficient $MODULE" >"$BOX/linked"
+    ln -s "$BOX/linked" /etc/pam.d/mylocker
+    ln -s /nonexistent /etc/pam.d/dangling
+    uninstall
+    expect_failure
+    present "$MODULE"
+    said "/etc/pam.d/mylocker"
+    not_said "/etc/pam.d/dangling"
+}
+
+case_uninstall_nothing_installed() {
+    uninstall
+    expect_status 0
+    not_said "was kept"
+}
+
+case_uninstall_gui_touches_nothing() {
+    installed
+    trace_helper
+    snapshot /etc/pam.d /usr/local /etc/face-auth.toml >"$BOX/before"
+    uninstall --gui
+    expect_status 0
+    snapshot /etc/pam.d /usr/local /etc/face-auth.toml >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+    absent "$BOX/helper.log"
+}
+
+if [ "${1:-}" = --inside ]; then
+    TOP="$2" BOX="$2/$3" REPO="$2/$3/repo" OUT="$2/$3/out"
+    if [ "$(id -u)" -ne 0 ] || [ "$(readlink /proc/self/ns/mnt)" = "$OUTER_MNT_NS" ]; then
+        echo "ABORT: not in a new namespace"
+        exit 99
+    fi
+    cover
+    assert_covered
+    [ "$3" != probe ] || exit 0
+    mkdir -p "$BOX/bin"
+    cp -a "$TOP/repo" "$REPO"
+    plasma_fixture >/usr/lib/pam.d/plasmalogin
+    simple_fixture >/etc/pam.d/sudo
+    "case_$3"
+    exit 0
+fi
+
+# ---- Outside ----
+
+SELF="$(readlink -f "$0")"
+SOURCE="$(dirname "$(dirname "$SELF")")"
+TOP="$(mktemp -d)"
+trap 'chmod -R u+rwx "${TOP:?}"; rm -rf "${TOP:?}"' EXIT
+OUTER_MNT_NS="$(readlink /proc/self/ns/mnt)"
+export OUTER_MNT_NS
+
+inside() { unshare -rm bash "$SELF" --inside "$TOP" "$1"; }
+
+skip() {
+    echo "SKIP: deploy-test.sh: $1"
+    exit 0
+}
+
+mkdir "$TOP/probe"
+command -v cargo >/dev/null || skip "cargo is needed to build the PAM module"
+unshare -rm true 2>/dev/null || skip "unprivileged user namespaces are not available"
+inside probe >"$TOP/probe.log" 2>&1 \
+    || skip "cannot cover $COVERED in a user namespace: $(tail -n1 "$TOP/probe.log")"
+
+# What these scripts would change if a case escaped its namespace.
+real_system() {
+    local path
+    for path in /etc/pam.d /etc/face-auth.toml /usr/local /var/lib/face-auth \
+                "$SOURCE/$HOST_SO" "$SOURCE/$MUSL_DIR"; do
+        if [ -e "$path" ]; then
+            find "$path" -printf '%p %y %m %u:%g %s %T@ %l\n' 2>/dev/null || true
+        else
+            echo "$path missing"
+        fi
+    done | sort
+}
+real_system >"$TOP/real.before"
+
+mkdir "$TOP/repo"
+for item in Cargo.toml Cargo.lock README.md crates config pam selinux deploy.sh uninstall.sh; do
+    cp -a "$SOURCE/$item" "$TOP/repo/"
+done
+
+# The command deploy.sh uses; case_builds_when_nothing_prebuilt checks that.
+MODULE_TARGET="${CARGO_TARGET_DIR:-$TOP/target}"
+(cd "$TOP/repo" && CARGO_TARGET_DIR="$MODULE_TARGET" cargo build --quiet --release -p pam-authface)
+cp "$MODULE_TARGET/release/libpam_authface.so" "$TOP/module.so"
+find "$TOP/repo" -exec touch -h -d "2026-01-01" {} +
+
+# The system's tools without the ones whose presence changes what the scripts
+# do. curl fails, so a case that tries to download is noticed.
+mkdir "$TOP/tools"
+for dir in /usr/bin /bin /usr/sbin /sbin; do
+    find "$dir/" -maxdepth 1 ! -type d -exec ln -sf -t "$TOP/tools" {} +
+done
+for tool in cargo rustc podman docker checkmodule semodule_package semodule curl sudo; do
+    rm -f "${TOP:?}/tools/${tool:?}"
+done
+printf '#!/bin/bash\necho "unexpected download"\nexit 1\n' >"$TOP/tools/curl"
+chmod +x "$TOP/tools/curl"
+
+FAILED=0
+CASES="$(compgen -A function case_)"
+declare -A PIDS
+for name in $CASES; do
+    name="${name#case_}"
+    mkdir "$TOP/$name"
+    inside "$name" >"$TOP/$name.log" 2>&1 &
+    PIDS[$name]=$!
+done
+for name in $CASES; do
+    name="${name#case_}"
+    if wait "${PIDS[$name]}"; then
+        echo "ok   ${name//_/ }"
+    else
+        echo "FAIL ${name//_/ }"
+        cat "$TOP/$name.log"
+        FAILED=1
+    fi
+done
+
+real_system >"$TOP/real.after"
+if cmp -s "$TOP/real.before" "$TOP/real.after"; then
+    echo "ok   the real system is unchanged"
+else
+    echo "FAIL the real system changed while the tests ran"
+    diff "$TOP/real.before" "$TOP/real.after" || true
+    FAILED=1
+fi
+
+exit "$FAILED"

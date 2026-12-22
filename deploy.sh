@@ -16,6 +16,7 @@ CONFIG_DIR="/etc"
 PAM_DIR="/etc/pam.d"
 VAR_DIR="/var/lib/face-auth"
 SELINUX_DIR="/usr/local/share/face-auth/selinux"
+MODULE="/usr/local/lib/security/pam_authface.so"
 
 PAM_LINE="auth       sufficient  pam_exec.so quiet /usr/local/bin/face-auth"
 
@@ -38,6 +39,8 @@ done
 # ---- Build ----
 MUSL_TARGET="x86_64-unknown-linux-musl"
 ARTIFACT_DIR="target/$MUSL_TARGET/release"
+# glibc, for the host: the login process loads it.
+MODULE_ARTIFACT="target/release/libpam_authface.so"
 
 # Locate cargo. This script runs under sudo, and root's PATH normally does not
 # include the invoking user's rustup installation, so look there as well.
@@ -74,12 +77,32 @@ build_with_cargo() {
         echo ""
         echo "Build failed. If the error mentions a missing target, add it with:"
         echo "  rustup target add $MUSL_TARGET"
+        echo "or, with Arch's own rust package:"
+        echo "  sudo pacman -S --needed rust-musl musl"
         return 1
     fi
 }
 
-if [ -f "$ARTIFACT_DIR/face-auth" ] && [ -f "$ARTIFACT_DIR/face-enroll" ] \
-   && [ -z "${FACE_AUTH_FORCE_BUILD:-}" ]; then
+# artifact_state <file>... — missing, stale (a build input is newer than one of
+# them) or current. Without this an upgrade would install the previous build.
+artifact_state() {
+    local artifact
+    for artifact in "$@"; do
+        [ -f "$artifact" ] || { echo missing; return; }
+    done
+    for artifact in "$@"; do
+        if [ -n "$(find Cargo.toml Cargo.lock crates -type f \
+                ! -name '*~' ! -name '*.sw[op]' \
+                -newer "$artifact" -print -quit 2>/dev/null)" ]; then
+            echo stale
+            return
+        fi
+    done
+    echo current
+}
+
+BINARIES_STATE="$(artifact_state "$ARTIFACT_DIR/face-auth" "$ARTIFACT_DIR/face-enroll")"
+if [ "$BINARIES_STATE" = current ] && [ -z "${FACE_AUTH_FORCE_BUILD:-}" ]; then
     echo "Using pre-built binaries from $ARTIFACT_DIR/"
 elif CARGO_BIN="$(find_cargo)"; then
     echo "Building face-auth with $CARGO_BIN..."
@@ -90,7 +113,15 @@ else
         command -v "$engine" &>/dev/null && { CONTAINER_ENGINE="$engine"; break; }
     done
 
-    echo "Error: no Rust toolchain found, and no pre-built binaries in $ARTIFACT_DIR/."
+    if [ "$BINARIES_STATE" = stale ]; then
+        echo "Error: the binaries in $ARTIFACT_DIR/ are older than the sources,"
+        echo "and no Rust toolchain was found to rebuild them."
+        echo ""
+        echo "If you have just rebuilt them and cargo had nothing to do, mark them current:"
+        echo "  touch $ARTIFACT_DIR/face-auth $ARTIFACT_DIR/face-enroll"
+    else
+        echo "Error: no Rust toolchain found, and no pre-built binaries in $ARTIFACT_DIR/."
+    fi
     echo ""
 
     if [ -n "$CONTAINER_ENGINE" ]; then
@@ -105,17 +136,18 @@ else
         echo "    docker.io/library/rust:alpine \\"
         echo "    sh -c 'apk add --no-cache musl-dev && \\"
         echo "           cargo build --release --target $MUSL_TARGET \\"
-        echo "             -p face-auth -p face-enroll'"
+        echo "             -p face-auth -p face-enroll && \\"
+        echo "           touch $ARTIFACT_DIR/face-auth $ARTIFACT_DIR/face-enroll'"
         echo ""
         echo "Option 2 — install a Rust toolchain:"
     else
         echo "Install a Rust toolchain:"
     fi
 
-    echo "  Arch/CachyOS:  sudo pacman -S --needed rust"
+    echo "  Arch/CachyOS:  sudo pacman -S --needed rust rust-musl musl"
     echo "  Fedora:        sudo dnf install rust cargo"
     echo "  Or rustup:     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
-    echo "  Then:          rustup target add $MUSL_TARGET"
+    echo "  With rustup, then:  rustup target add $MUSL_TARGET"
     echo ""
     echo "Either way, re-run sudo ./deploy.sh afterwards."
     exit 1
@@ -127,6 +159,25 @@ for bin in face-auth face-enroll; do
         exit 1
     fi
 done
+
+# The module is only needed by the login managers, so without it the rest of
+# the install goes ahead.
+MODULE_PROBLEM=""
+MODULE_STATE="$(artifact_state "$MODULE_ARTIFACT")"
+if [ "$MODULE_STATE" = current ] && [ -z "${FACE_AUTH_FORCE_BUILD:-}" ]; then
+    echo "Using pre-built PAM module $MODULE_ARTIFACT"
+elif CARGO_BIN="$(find_cargo)"; then
+    echo "Building the PAM module with $CARGO_BIN..."
+    if ! as_user "$CARGO_BIN" build --release -p pam-authface; then
+        MODULE_PROBLEM="the PAM module could not be built"
+    elif [ ! -f "$MODULE_ARTIFACT" ]; then
+        MODULE_PROBLEM="the build did not produce $MODULE_ARTIFACT"
+    fi
+elif [ "$MODULE_STATE" = stale ]; then
+    MODULE_PROBLEM="$MODULE_ARTIFACT is older than the sources and there is no Rust toolchain to rebuild it"
+else
+    MODULE_PROBLEM="there is no $MODULE_ARTIFACT and no Rust toolchain to build it"
+fi
 
 # ---- Install binaries ----
 echo "Installing binaries..."
@@ -250,6 +301,63 @@ for service in sudo swaylock gdm-password; do
     fi
 done
 
+# ---- Login managers ----
+LOGIN_CONFIGURED=()
+LOGIN_WARNINGS=()
+
+warn_login() {
+    echo "Warning: $1"
+    LOGIN_WARNINGS+=("Warning: $1")
+}
+
+# A login process may have the installed module mapped, so the new one is
+# renamed into place instead of being written over it.
+install_module() {
+    local dir new
+    dir="$(dirname "$MODULE")"
+    [ -d "$dir" ] || install -d -o root -g root -m 0755 "$dir" || return 1
+    new="$(mktemp "$dir/.pam_authface.XXXXXX")" || return 1
+    if install -o root -g root -m 0755 "$MODULE_ARTIFACT" "$new" \
+       && sync "$new" && mv -fT "$new" "$MODULE"; then
+        return 0
+    fi
+    rm -f "$new"
+    return 1
+}
+
+if [ -z "$MODULE_PROBLEM" ]; then
+    echo "Installing PAM module..."
+    install_module || MODULE_PROBLEM="$MODULE could not be written"
+fi
+
+if [ -z "$MODULE_PROBLEM" ]; then
+    # Only now that the module is in place may a PAM file refer to it.
+    for service in plasmalogin sddm; do
+        status=0
+        output="$(bash pam/login-manager.sh install "$service" 2>&1)" || status=$?
+        # 3: this login manager is not installed.
+        [ "$status" -ne 3 ] || continue
+        [ -z "$output" ] || echo "$output"
+        case "$status" in
+            0) LOGIN_CONFIGURED+=("$service") ;;
+            4) warn_login "$service was not configured for face login: $PAM_DIR/$service has an unsupported layout or an edited authFace block. Its password login is unchanged." ;;
+            *) warn_login "$service was not configured for face login: updating $PAM_DIR/$service failed. Its password login is unchanged." ;;
+        esac
+    done
+else
+    warn_login "login managers (Plasma Login Manager, SDDM) were skipped: $MODULE_PROBLEM. Their password login is unchanged."
+    if [ -f "$MODULE" ]; then
+        echo "The PAM module from an earlier install stays in place."
+    else
+        # Do not leave a block from an earlier install without its module.
+        for service in plasmalogin sddm; do
+            grep -qsF "$MODULE" "$PAM_DIR/$service" || continue
+            bash pam/login-manager.sh remove "$service" \
+                || warn_login "$PAM_DIR/$service refers to $MODULE, which is not installed, and could not be cleaned up. Fix that file by hand, as described above, before logging out."
+        done
+    fi
+fi
+
 # ---- SELinux policy (for lock screen) ----
 if command -v checkmodule &>/dev/null && command -v semodule_package &>/dev/null; then
     echo "Installing SELinux policy module for lock-screen camera access..."
@@ -314,4 +422,15 @@ echo "Then test:"
 echo "  sudo -k && sudo true    # should authenticate via face"
 echo "  (lock screen: Super+L, then press a key to unlock)"
 echo ""
+if [ "${#LOGIN_CONFIGURED[@]}" -gt 0 ]; then
+    echo "Face login is set up for: ${LOGIN_CONFIGURED[*]}"
+    echo "  At the login screen, press Enter with an empty password to scan your face."
+    echo "  Typing a password works as before. KWallet still asks for its password"
+    echo "  after a face login."
+    echo ""
+fi
+if [ "${#LOGIN_WARNINGS[@]}" -gt 0 ]; then
+    printf '%s\n' "${LOGIN_WARNINGS[@]}"
+    echo ""
+fi
 echo "To uninstall: sudo ./uninstall.sh"

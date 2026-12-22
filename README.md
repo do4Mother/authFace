@@ -12,6 +12,7 @@ By [Peter Falkingham](https://peterfalkingham.com)
 > Includes improvements contributed via [SamVivan1/authFace](https://github.com/SamVivan1/authFace) — robust IR camera detection, distro-aware PAM configuration, and the GNOME Shell lock-screen scan indicator. See [Upstream Merges & Security Pass](#upstream-merges--security-pass).
 
 - **Face unlock for sudo, lock screen (GNOME/Sway), and `gdm-password`**
+- **Face login for Plasma Login Manager and SDDM** on Arch-family systems — see [Login managers](#login-managers-plasma-login-manager-and-sddm)
 - **~2 seconds** from camera poll to authenticated
 - **Static musl binary** — no dependencies, no runtime
 - **No daemon, no systemd units, no D-Bus**
@@ -48,9 +49,9 @@ is needed**.
 ## Features
 
 - **Windows Hello–compatible IR camera support** — raw GREY format, no RGB camera needed
-- **Automatic password fallback** — if face auth fails, times out, or no camera, PAM falls through to password
+- **Automatic password fallback** — if face auth fails, times out, or no camera, you can still use your password
 - **Static musl binary** (~20 MB, zero runtime dependencies) — copy to any Linux system
-- **No daemon, no systemd, no D-Bus** — just `pam_exec.so` triggered by PAM
+- **No daemon, no systemd, no D-Bus** — PAM starts `face-auth` through `pam_exec.so`, or through the bundled `pam_authface.so` for login managers
 - **Configurable** via `/etc/face-auth.toml`, `~/.config/face-auth.toml`, or environment variables
 - **Built-in capture timeout** (5s default) — camera hang won't lock you out
 - **GTK4 settings GUI** — select IR camera, adjust threshold, preview live feed, enroll, improve matching, and test face recognition
@@ -103,6 +104,8 @@ The GUI is optional and deployed separately (no GTK dependencies bundled with th
 ### Software (target system — where you deploy)
 
 - PAM with `pam_exec.so` (standard on all distros)
+- For Plasma Login Manager and SDDM: an Arch-family PAM layout, where the login
+  manager's file includes `system-login`
 - SELinux (Fedora/Bluefin/Silverblue) — deploy script installs policy automatically
 - `policycoreutils` for SELinux policy compilation (installed by default on Fedora)
 - For the GUI: GTK4 + libadwaita runtime libraries (system-installed, not bundled)
@@ -110,7 +113,8 @@ The GUI is optional and deployed separately (no GTK dependencies bundled with th
 ### Software (build system — where you compile)
 
 You need a Rust toolchain. For the core auth (musl), add `x86_64-unknown-linux-musl` target.
-For the GUI (dynamic GTK), the host target is sufficient.
+For the login manager PAM module and the GUI (dynamic GTK), the host target is sufficient.
+On Arch, `sudo pacman -S --needed rust rust-musl musl` installs everything the core needs.
 
 ## Building from Source
 
@@ -127,6 +131,9 @@ rustup target add x86_64-unknown-linux-musl
 git clone https://github.com/pfalkingham/authFace.git
 cd authFace
 cargo build --release --target x86_64-unknown-linux-musl -p face-auth -p face-enroll
+
+# PAM module for Plasma Login Manager and SDDM (host target, not musl)
+cargo build --release -p pam-authface
 
 # Deploy
 sudo ./deploy.sh
@@ -157,11 +164,19 @@ driven through `sudo -u` often fails on a missing `XDG_RUNTIME_DIR`.
 podman run --rm -v "$PWD":/src:Z -w /src docker.io/library/rust:alpine \
   sh -c 'apk add --no-cache musl-dev && \
          cargo build --release --target x86_64-unknown-linux-musl \
-           -p face-auth -p face-enroll'
+           -p face-auth -p face-enroll && \
+         touch target/x86_64-unknown-linux-musl/release/face-auth \
+               target/x86_64-unknown-linux-musl/release/face-enroll'
 sudo ./deploy.sh
 ```
 
+`touch` marks the binaries as current when cargo had nothing to rebuild;
+`deploy.sh` refuses binaries older than the sources.
+
 `rust:alpine` targets musl natively, so the result is the same static binary.
+This does not build the PAM module for login managers, which must be built
+against the host's glibc. Without it `deploy.sh` prints a warning, skips the
+login managers and installs the rest.
 Run the container as your own user (not under `sudo`) so the files in `target/`
 stay yours. This does not work for the GTK GUI, which links against the host's
 GTK4 and must be built on the host.
@@ -211,12 +226,13 @@ sudo ./deploy.sh
 
 | Step | What | Details |
 |------|------|---------|
-| Build | Compiles if `cargo` is available | Falls back to pre-built binaries in `target/` |
+| Build | Uses the build in `target/` if it is newer than the sources, otherwise runs `cargo` | Stops if the binaries are missing or outdated and there is no `cargo`. Set `FACE_AUTH_FORCE_BUILD=1` to always rebuild |
 | Binaries | Installs to `/usr/local/bin` | `face-auth` + `face-enroll` |
 | Detection model | Downloads `version-slim-320.onnx` if missing | From Ultra-Light-Fast-Generic-Face-Detector-1MB upstream |
 | Recog. model | Downloads from InsightFace | `w600k_mbf.onnx` (~13 MB) to `/usr/local/share/face-auth/` |
 | Config | Installs default config | `/etc/face-auth.toml` |
 | PAM | Patches PAM service files | Adds `sufficient` `pam_exec.so quiet` to `sudo`, `gdm-password`, `swaylock` |
+| Login managers | Installs the PAM module and its PAM block | `/usr/local/lib/security/pam_authface.so`; `plasmalogin` and `sddm`, whichever is installed |
 | SELinux | Compiles and loads policy | Allows `xdm_t` to mmap camera for lock-screen auth |
 | Storage | Creates embeddings directory | `/var/lib/face-auth/<user>/` with sticky bit |
 
@@ -224,7 +240,8 @@ GDM lock-screen patching is **distro-aware**:
 - **Fedora/Bluefin/Silverblue** — inserts after `pam_selinux_permit.so`
 - **Ubuntu/Debian** — inserts after `#%PAM-1.0`
 
-Each PAM file is backed up with a `.face-auth.bak` suffix.
+Each of these PAM files is backed up with a `.face-auth.bak` suffix. For login
+managers, see [below](#login-managers-plasma-login-manager-and-sddm).
 
 ### GUI (optional settings panel)
 
@@ -252,6 +269,10 @@ sudo ./uninstall.sh --purge
 ```
 
 Restores PAM backups, removes binaries, models, config, SELinux policy, desktop entries, and icons.
+
+The login manager blocks are removed first. If one cannot be removed, or another
+file in `/etc/pam.d` still refers to `pam_authface.so`, the module is kept, the
+rest is uninstalled, and the script says what to do and exits with an error.
 
 ## Configuration
 
@@ -336,6 +357,8 @@ shell at the next `sudo`.
 
 ## PAM Integration
 
+### sudo, GDM and swaylock
+
 The deploy script adds a `sufficient` `pam_exec.so quiet` line to:
 
 | Service | File | Insertion point |
@@ -351,6 +374,52 @@ If it fails (no match, no camera, timeout), PAM falls through to password prompt
 
 No `timeout`, `setenv`, or `env_pass` flags are needed — face-auth reads the camera
 (not stdin) and resolves `PAM_USER` via its own fallback chain.
+
+### Login managers (Plasma Login Manager and SDDM)
+
+`deploy.sh` configures `plasmalogin` and `sddm` if they are installed. They use a
+small PAM module, `pam_authface.so`, which runs `face-auth` only when no password
+was typed. **At the login screen, leave the password empty and press Enter.**
+
+| At the login screen | Result |
+|---|---|
+| Password typed | Checked immediately, with no face scan |
+| Empty password, face matches | Logged in |
+| Empty password, no match | Rejected. Try again or type the password. Not counted as a failed attempt |
+| Empty password, camera covered or no face in view | Same as no match |
+| Empty password, camera broken or no face enrolled | The empty password goes to the password check, so it can count as a failed attempt in `pam_faillock` |
+
+- **Not yet tested on a real login screen.** The scripts and the module are
+  covered by automated tests only. For the first login, keep a root shell open
+  on another TTY.
+- **KWallet still asks for its password** after a face login, because there is
+  no typed password to unlock it with. Unlocking it is planned as a separate step.
+- **Arch-family PAM layouts only.** The file must have exactly one
+  `auth include system-login` (or `substack`) line. Anything else is left
+  unchanged, with a warning.
+- **The KDE lock screen is not covered**, only the login screen.
+- The account lock (`pam_faillock`), valid shell and `nologin` checks still run
+  before the face scan.
+
+**Do not edit the lines between `# authface-begin` and `# authface-end`.** An
+edited block is refused by both the installer and the uninstaller, so that your
+changes are not thrown away. Put your own lines outside the markers.
+
+If the login manager only has a packaged file in `/usr/lib/pam.d`, the installer
+creates a copy in `/etc/pam.d`, which overrides it. Re-run `sudo ./deploy.sh`
+after login manager updates to pick up changes to the packaged file.
+
+#### Recovery
+
+If the login screen does not let you in, switch to a TTY (for example
+Ctrl+Alt+F3), log in with your password, and run this from the repository:
+
+```bash
+sudo pam/login-manager.sh remove plasmalogin   # or: sddm
+```
+
+This restores the login manager's original PAM setup and leaves the rest of
+authFace installed.
 
 ## Lock Screen Scan Indicator (GNOME Shell extension)
 
@@ -396,7 +465,8 @@ Everything lives in `~/.local/share/gnome-shell/extensions/` — immutable-frien
 ## How It Works
 
 ```
-PAM (sudo / gdm-password / swaylock)
+PAM (sudo / gdm-password / swaylock via pam_exec.so,
+     plasmalogin / sddm via pam_authface.so when no password was typed)
   │
   ▼
 face-auth (static binary)
@@ -410,8 +480,14 @@ face-auth (static binary)
   ├─ Resize to 112×112, normalize to [-1, 1]
   ├─ tract-onnx inference (MobileFaceNet, 512-d embedding)
   ├─ Cosine similarity vs stored embeddings (default threshold 0.6)
-  └─ Exit 0 (match) or exit 1 (no match → password prompt)
+  └─ Exit 0 (match), 1 (no match) or 2 (setup error or declined session)
 ```
+
+| Exit code | Meaning | `pam_exec.so` services | Login managers |
+|---|---|---|---|
+| 0 | Match | Authenticated | Authenticated |
+| 1 | The scan finished without a match | Password prompt | Rejected, try again |
+| 2 | Setup error (camera, model, config, no enrolled face) or declined remote session | Password prompt | Password check |
 
 ## Model
 
@@ -456,7 +532,7 @@ sudo usermod -aG video $USER
 sudo -k; RUST_LOG=face_auth_core=debug,face_auth=debug sudo true
 
 # Check PAM logs
-journalctl | grep -i "pam_exec\|face-auth"
+journalctl | grep -i "pam_exec\|face-auth\|authface"
 
 # SELinux denials
 journalctl -k | grep face-auth | grep denied
@@ -510,6 +586,11 @@ cargo run --example detect-camera
 Lists every V4L2 node, whether its name looks like an IR sensor, whether it
 really opens as a GREY capture device, and which one authentication would pick.
 
+V4L2 cuts names off at 31 characters, so "Integrated Camera: Integrated IR" is
+listed as "Integrated Camera: Integrated I". A name of exactly 31 characters
+therefore also counts as IR when its last word is the start of "IR" or
+"infrared". The device must still open as GREY.
+
 ### Multi-camera picks the wrong device / no device selected
 
 ```bash
@@ -549,9 +630,12 @@ A user config may only make matching *stricter*. To loosen it, lower
   A high-quality IR-visible print or a 3D mask may bypass verification. This is
   the main residual risk and it is inherent to the approach — treat face unlock
   as a convenience over a password you still have, not as a stronger factor.
-- **No rate limiting or lockout.** Every prompt allows a fresh scan window.
-  PAM's own `pam_faildelay`/`pam_tally2` are not wired up.
-- **`sufficient` bypasses the rest of the auth stack.** A successful match
+- **No rate limiting or lockout for face scans.** Every prompt allows a fresh
+  scan window, and a face that does not match is not counted as a failed
+  attempt. PAM's own `pam_faildelay`/`pam_tally2` are not wired up. For login
+  managers, an account already locked by `pam_faillock` is refused before the scan.
+- **`sufficient` bypasses the rest of the auth stack** (sudo, GDM and swaylock;
+  for login managers a match skips only `system-login`). A successful match
   satisfies authentication outright; any other `auth` module below the
   face-auth line is skipped. That is the point, but it means the strength of
   the whole stack becomes the strength of the face match.
@@ -582,11 +666,15 @@ authFace/
         verify.rs            # Cosine similarity
     face-auth/               # PAM binary (stdin-less, PAM_USER fallback)
     face-enroll/             # Enrollment CLI
+    pam-authface/            # PAM module for login managers (runs face-auth)
     face-auth-gtk/           # GTK4 settings GUI
   config/
     face-auth.toml.example   # Documented config template
   data/
     desktop file + icon      # App launcher assets
+  pam/
+    login-manager.sh         # Adds or removes the block for plasmalogin / sddm
+    sudo, swaylock, gdm-password  # Reference pam_exec lines
   selinux/
     face-auth.te             # SELinux policy source
   extensions/
@@ -594,6 +682,9 @@ authFace/
       extension.js
       metadata.json
       install-extension.sh
+  tests/
+    login-manager-test.sh    # Tests for pam/login-manager.sh
+    deploy-test.sh           # Tests for deploy.sh and uninstall.sh, in a user namespace
   deploy.sh                  # Core auth installer
   deploy-gui.sh              # Optional GUI installer
   uninstall.sh               # Removal script (--gui, --purge flags)
