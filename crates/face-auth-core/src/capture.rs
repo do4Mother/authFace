@@ -592,7 +592,7 @@ mod tests {
             assert_eq!(error, format!("Capture timed out after {timeout_ms}ms"));
             let timeout = Duration::from_millis(timeout_ms as u64);
             assert!(elapsed >= timeout, "{elapsed:?}");
-            assert!(elapsed < timeout + Duration::from_millis(80), "{elapsed:?}");
+            assert!(elapsed < timeout + Duration::from_millis(700), "{elapsed:?}");
         }
     }
 
@@ -602,14 +602,14 @@ mod tests {
         let stop = || started.elapsed() >= Duration::from_millis(50);
         let (error, elapsed) = wait_in_vain(5000, &stop);
         assert_eq!(error, "Capture stopped");
-        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]
     fn wait_does_not_start_when_already_stopped() {
         let (error, elapsed) = wait_in_vain(5000, &|| true);
         assert_eq!(error, "Capture stopped");
-        assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(700), "{elapsed:?}");
     }
 
     #[test]

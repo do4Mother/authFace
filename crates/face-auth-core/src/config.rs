@@ -18,6 +18,8 @@ const CAPTURE_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 100..=30_000;
 const SCAN_DURATION_RANGE: std::ops::RangeInclusive<u64> = 500..=30_000;
 const SCAN_INTERVAL_RANGE: std::ops::RangeInclusive<u64> = 0..=5_000;
 
+const MAX_USER_CONFIG_SIZE: usize = 64 * 1024;
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct FaceAuthConfig {
     pub device: Option<String>,
@@ -47,20 +49,26 @@ impl Default for FaceAuthConfig {
     }
 }
 
-/// Read a file, refusing to follow a symlink at the final component.
+/// Read a regular file, refusing to follow a symlink at the final component.
+/// Stops one byte past `MAX_USER_CONFIG_SIZE`, so that callers can tell that a
+/// file is too large.
 ///
 /// Used for config files under a user's home: the authentication helper runs
 /// as root, and a symlink there would otherwise aim root's read at a file the
-/// user cannot open themselves.
-fn read_nofollow(path: &Path) -> std::io::Result<String> {
+/// user cannot open themselves. A FIFO would block the open for good, hence
+/// `O_NONBLOCK`, which has no effect on regular files.
+fn read_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf)?;
-    Ok(buf)
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut contents = Vec::new();
+    file.take(MAX_USER_CONFIG_SIZE as u64 + 1).read_to_end(&mut contents)?;
+    Ok(contents)
 }
 
 impl FaceAuthConfig {
@@ -267,16 +275,24 @@ fn load_user_overlay(username: &str) -> Option<FaceAuthConfig> {
         .map_err(|e| tracing::debug!("no passwd entry for '{username}': {e}"))
         .ok()?;
 
-    let path = info.home.join(".config/face-auth.toml");
-    let contents = read_nofollow(&path)
+    read_user_overlay(&info.home.join(".config/face-auth.toml"))
+}
+
+fn read_user_overlay(path: &Path) -> Option<FaceAuthConfig> {
+    let contents = read_nofollow(path)
         .map_err(|e| tracing::debug!("no readable user config at {}: {e}", path.display()))
         .ok()?;
 
     // Cap the size so a huge or binary file cannot become a parsing problem.
-    if contents.len() > 64 * 1024 {
+    if contents.len() > MAX_USER_CONFIG_SIZE {
         tracing::warn!("user config {} too large, ignoring", path.display());
         return None;
     }
+
+    // After the size check, because a file cut short may end inside a character.
+    let contents = String::from_utf8(contents)
+        .map_err(|e| tracing::debug!("no readable user config at {}: {e}", path.display()))
+        .ok()?;
 
     match toml::from_str::<FaceAuthConfig>(&contents) {
         Ok(cfg) => Some(cfg),
@@ -416,5 +432,85 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(FaceAuthConfig::default().validate().is_ok());
+    }
+
+    /// A user config in a directory of its own, removed on drop.
+    struct UserConfig(PathBuf);
+
+    impl UserConfig {
+        fn new(test: &str) -> Self {
+            let name = format!("face-auth-config-{}-{test}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("face-auth.toml")
+        }
+
+        /// Valid settings, padded with a comment to `size` bytes.
+        fn write(&self, size: usize) {
+            let mut contents = "threshold = 0.8\n#".to_string();
+            contents.push_str(&"x".repeat(size - contents.len()));
+            std::fs::write(self.path(), contents).unwrap();
+        }
+    }
+
+    impl Drop for UserConfig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn user_config_is_read_up_to_the_size_limit() {
+        let config = UserConfig::new("size");
+        for size in [100, MAX_USER_CONFIG_SIZE] {
+            config.write(size);
+            let overlay = read_user_overlay(&config.path()).expect("usable");
+            assert_eq!(overlay.threshold, Some(0.8), "{size}");
+        }
+        config.write(MAX_USER_CONFIG_SIZE + 1);
+        assert!(read_user_overlay(&config.path()).is_none());
+    }
+
+    #[test]
+    fn user_config_that_is_huge_is_not_read_whole() {
+        let config = UserConfig::new("huge");
+        let file = std::fs::File::create(config.path()).unwrap();
+        file.set_len(64 * 1024 * 1024).unwrap(); // sparse
+        let contents = read_nofollow(&config.path()).unwrap();
+        assert_eq!(contents.len(), MAX_USER_CONFIG_SIZE + 1);
+        assert!(read_user_overlay(&config.path()).is_none());
+    }
+
+    #[test]
+    fn user_config_that_is_no_file_is_ignored() {
+        let config = UserConfig::new("kind");
+        assert!(read_user_overlay(&config.path()).is_none(), "missing");
+        assert!(read_user_overlay(&config.0).is_none(), "directory");
+
+        config.write(100);
+        let link = config.0.join("link");
+        std::os::unix::fs::symlink(config.path(), &link).unwrap();
+        assert!(read_user_overlay(&link).is_none(), "symlink");
+    }
+
+    #[test]
+    fn user_config_that_is_a_fifo_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let config = UserConfig::new("fifo");
+        let path = std::ffi::CString::new(config.path().as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+        // In a thread, so that a blocked open fails the test instead of hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = config.path();
+        std::thread::spawn(move || sender.send(read_user_overlay(&path).is_none()));
+        let ignored = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(ignored, Ok(true));
     }
 }

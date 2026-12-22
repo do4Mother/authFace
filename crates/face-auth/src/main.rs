@@ -1,12 +1,15 @@
-//! PAM authentication helper, invoked via `pam_exec.so`. With `--serve`, the
-//! root service behind the KDE lock screen instead: see `serve.rs`.
+//! PAM authentication helper, invoked via `pam_exec.so`.
 //!
-//! Exit 0 authenticates the user. Exit 1 means a completed scan did not match;
-//! exit 2 means a setup error or a declined session, so no verdict on the face
-//! was reached. `pam_exec` treats both as failure and falls through to the next
-//! module in the stack (normally a password prompt). Everything this process
-//! reads from its environment is attacker-influenced except `PAM_USER`, which
-//! `pam_exec` sets from the PAM handle itself.
+//! With `--serve` it is the root service behind the KDE lock screen instead:
+//! see `serve.rs`. That exit code carries no verdict. It is 0 after any answer,
+//! including "no match", and the answer itself goes over the socket.
+//!
+//! In PAM mode, exit 0 authenticates the user. Exit 1 means a completed scan did
+//! not match; exit 2 means a setup error or a declined session, so no verdict on
+//! the face was reached. `pam_exec` treats both as failure and falls through to
+//! the next module in the stack (normally a password prompt). Everything this
+//! process reads from its environment is attacker-influenced except `PAM_USER`,
+//! which `pam_exec` sets from the PAM handle itself.
 
 mod protocol;
 mod serve;
