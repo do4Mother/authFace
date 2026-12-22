@@ -605,8 +605,9 @@ frame dark, the illuminator is not firing.
 Some cameras keep the illuminator off until the host asks for it, as Windows
 does for every face login. authFace makes the same request (Microsoft's UVC face
 authentication control) while it captures, and restores the setting afterwards.
-A camera without that control is used as it is. If you enrolled before this was
-added, enrol again: those templates were made from daylight alone.
+If your camera needed this and you enrolled before it was added, enrol again:
+those templates were made from daylight alone. A camera without that control, or
+without its alternating illumination mode, is used as it is.
 
 A dark frame is worse than useless: histogram equalisation stretches its narrow
 range across the full scale and turns sensor noise into a high-contrast grey

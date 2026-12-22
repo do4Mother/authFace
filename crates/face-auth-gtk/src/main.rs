@@ -256,6 +256,13 @@ fn build_ui(app: &libadwaita::Application) {
         glib::ControlFlow::Continue
     });
 
+    // The timer above keeps the state alive until the process exits, so it is
+    // never dropped. Stop here, or the camera keeps its illuminator setting.
+    window.connect_close_request(move |_| {
+        state.controller.borrow_mut().stop();
+        glib::Propagation::Proceed
+    });
+
     window.present();
 }
 

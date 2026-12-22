@@ -6,7 +6,9 @@
 //!
 //! Reference: "Microsoft extensions to USB Video Class 1.5 specification",
 //! MSXU_CONTROL_FACE_AUTHENTICATION. Only values the camera itself reports as
-//! supported are written, and the previous value is put back afterwards.
+//! supported are written, and the previous value is put back afterwards. A
+//! process that is killed cannot do that; the mode then stays selected, which
+//! only matters to whatever streams from the infrared sensor next.
 
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ const MS_EXTENSION_GUID: [u8; 16] = [
 ];
 const FACE_AUTH_SELECTOR: u8 = 6;
 /// Light every other frame, so lit and ambient frames alternate.
-const ALTERNATING_ILLUMINATION: u16 = 1 << 1;
+const ALTERNATING_ILLUMINATION: u8 = 1 << 1;
 
 const DESC_INTERFACE: u8 = 0x04;
 const DESC_CS_INTERFACE: u8 = 0x24;
@@ -29,7 +31,9 @@ const UVC_GET_MAX: u8 = 0x83;
 const UVC_GET_LEN: u8 = 0x85;
 /// `_IOWR('u', 0x21, struct uvc_xu_control_query)` on x86_64.
 const UVCIOC_CTRL_QUERY: u64 = 0xc010_7521;
-/// A count byte and up to 21 streams. Larger answers are not this control.
+/// Size of one stream's entry: its interface number and 56 flag bits.
+const ENTRY_SIZE: usize = 8;
+/// Room for seven streams. Larger answers are not this control.
 const MAX_CONTROL_SIZE: usize = 64;
 
 #[repr(C)]
@@ -73,7 +77,10 @@ impl Illuminator {
         query(fd, unit, UVC_GET_CUR, &mut previous).ok()?;
         query(fd, unit, UVC_GET_MAX, &mut max).ok()?;
 
-        let mut wanted = with_illumination(&previous, &max)?;
+        let Some(mut wanted) = with_illumination(&previous, &max) else {
+            tracing::debug!(unit, ?previous, ?max, "infrared illuminator left as it is");
+            return None;
+        };
         match query(fd, unit, UVC_SET_CUR, &mut wanted) {
             Ok(()) => {
                 tracing::debug!(unit, "infrared illuminator enabled");
@@ -164,18 +171,22 @@ fn face_auth_unit(descriptors: &[u8], interface: u8) -> Option<u8> {
 /// `current` with alternating illumination selected for every stream whose
 /// `max` allows it. `None` if that changes nothing.
 ///
-/// The control is a count, then an interface number and 16 flag bits for each
-/// stream. Exactly one flag is set at a time.
+/// The control is a count, then an interface number and 56 flag bits for each
+/// stream. Exactly one flag is set at a time, and the known ones are all in the
+/// first flag byte.
 fn with_illumination(current: &[u8], max: &[u8]) -> Option<Vec<u8>> {
-    let end = 1 + 3 * *current.first()? as usize;
+    let end = 1 + ENTRY_SIZE * *current.first()? as usize;
     if max.first() != current.first() || current.len() < end || max.len() < end {
         return None;
     }
     let mut wanted = current.to_vec();
-    for at in (1..end).step_by(3) {
-        let supported = u16::from_le_bytes([max[at + 1], max[at + 2]]);
-        if max[at] == current[at] && supported & ALTERNATING_ILLUMINATION != 0 {
-            wanted[at + 1..at + 3].copy_from_slice(&ALTERNATING_ILLUMINATION.to_le_bytes());
+    for (entry, max) in wanted[1..end]
+        .chunks_exact_mut(ENTRY_SIZE)
+        .zip(max[1..end].chunks_exact(ENTRY_SIZE))
+    {
+        if entry[0] == max[0] && max[1] & ALTERNATING_ILLUMINATION != 0 {
+            entry[1..].fill(0);
+            entry[1] = ALTERNATING_ILLUMINATION;
         }
     }
     (wanted != current).then_some(wanted)
@@ -241,22 +252,66 @@ mod tests {
         assert_eq!(with_illumination(&on, &max), None);
     }
 
+    /// One 8-byte entry: an interface number and 56 flag bits.
+    fn stream(interface: u8, flags: u8) -> [u8; 8] {
+        [interface, flags, 0, 0, 0, 0, 0, 0]
+    }
+
+    fn control(streams: &[[u8; 8]]) -> Vec<u8> {
+        let mut c = vec![streams.len() as u8];
+        c.extend(streams.concat());
+        c
+    }
+
+    #[test]
+    fn handles_each_stream_on_its_own() {
+        // Both off, both able.
+        assert_eq!(
+            with_illumination(
+                &control(&[stream(3, 1), stream(5, 1)]),
+                &control(&[stream(3, 3), stream(5, 3)])
+            ),
+            Some(control(&[stream(3, 2), stream(5, 2)]))
+        );
+        // Only the second one is able.
+        assert_eq!(
+            with_illumination(
+                &control(&[stream(3, 1), stream(5, 1)]),
+                &control(&[stream(3, 1), stream(5, 3)])
+            ),
+            Some(control(&[stream(3, 1), stream(5, 2)]))
+        );
+        // The example in Microsoft's specification: the second is always lit.
+        assert_eq!(
+            with_illumination(
+                &control(&[stream(3, 1), stream(0x0b, 2)]),
+                &control(&[stream(3, 3), stream(0x0b, 2)])
+            ),
+            Some(control(&[stream(3, 2), stream(0x0b, 2)]))
+        );
+    }
+
     #[test]
     fn leaves_streams_without_the_mode_alone() {
-        assert_eq!(with_illumination(&[1, 3, 1, 0], &[1, 3, 1, 0]), None);
-        assert_eq!(
-            with_illumination(&[2, 3, 1, 0, 5, 1, 0], &[2, 3, 1, 0, 5, 3, 0]),
-            Some(vec![2, 3, 1, 0, 5, 2, 0])
-        );
+        let off = control(&[stream(3, 1)]);
+        assert_eq!(with_illumination(&off, &off), None);
+        // Background subtraction only.
+        assert_eq!(with_illumination(&off, &control(&[stream(3, 5)])), None);
         // Entries that name different streams cannot be compared.
-        assert_eq!(with_illumination(&[1, 3, 1, 0], &[1, 4, 3, 0]), None);
+        assert_eq!(with_illumination(&off, &control(&[stream(4, 3)])), None);
     }
 
     #[test]
     fn malformed_controls_are_refused() {
         assert_eq!(with_illumination(&[], &[]), None);
-        assert_eq!(with_illumination(&[0, 0, 0, 0], &[0, 0, 0, 0]), None);
-        assert_eq!(with_illumination(&[9, 3, 1, 0], &[9, 3, 3, 0]), None);
-        assert_eq!(with_illumination(&[1, 3, 1, 0], &[1, 3, 3]), None);
+        assert_eq!(with_illumination(&[0; 9], &[0; 9]), None);
+        let (off, max) = (control(&[stream(3, 1)]), control(&[stream(3, 3)]));
+        assert_eq!(with_illumination(&off[..8], &max), None);
+        assert_eq!(with_illumination(&off, &max[..8]), None);
+        // More entries announced than there is data for.
+        let (mut off, mut max) = (off, max);
+        off[0] = 9;
+        max[0] = 9;
+        assert_eq!(with_illumination(&off, &max), None);
     }
 }
