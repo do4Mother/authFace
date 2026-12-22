@@ -278,7 +278,7 @@ Login passwords stored with `face-wallet` are always deleted, for all users, wit
 or without `--purge`. If that fails, the script lists the files that are left and
 exits with an error. `--gui` leaves them alone.
 
-The login manager blocks are removed first. If one cannot be removed, or another
+The login manager blocks are removed next. If one cannot be removed, or another
 file in `/etc/pam.d` still refers to `pam_authface.so`, the module is kept, the
 rest is uninstalled, and the script says what to do and exits with an error.
 
