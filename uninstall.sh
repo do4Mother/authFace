@@ -33,7 +33,9 @@ CONFIG_DIR="/etc"
 PAM_DIR="/etc/pam.d"
 VAR_DIR="/var/lib/face-auth"
 MODULE="/usr/local/lib/security/pam_authface.so"
-LOGIN_MANAGER="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pam/login-manager.sh"
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+LOGIN_MANAGER="$SCRIPT_DIR/pam/login-manager.sh"
+LOCK_SCREEN="$SCRIPT_DIR/pam/lock-screen.sh"
 
 if [ "$USR_WRITABLE" = true ]; then
     ICON_DIR="/usr/share/icons/hicolor/scalable/apps"
@@ -80,6 +82,26 @@ stored_passwords() {
 echo "Removing stored login passwords..."
 PASSWORDS_LEFT=false
 PASSWORDS_REMOVED="$(stored_passwords -delete -print)" || PASSWORDS_LEFT=true
+
+# ---- KDE lock screen ----
+
+LOCK_SCREEN_PROBLEM=""
+if [ -f "$LOCK_SCREEN" ]; then
+    status=0
+    output="$(bash "$LOCK_SCREEN" remove 2>&1)" || status=$?
+    # 3: nothing to remove. 4: another program's file, which stays.
+    if [ "$status" -ne 3 ]; then
+        echo "Removing face unlock from the KDE lock screen..."
+        [ -z "$output" ] || echo "$output"
+    fi
+    case "$status" in
+        0|3|4) ;;
+        *) LOCK_SCREEN_PROBLEM="the error is shown above" ;;
+    esac
+elif [ -e /etc/systemd/system/face-auth.socket ] \
+    || grep -qs '^# authface-created: ' "$PAM_DIR/kde-face"; then
+    LOCK_SCREEN_PROBLEM="$LOCK_SCREEN is missing"
+fi
 
 # ---- Login managers ----
 #
@@ -190,7 +212,7 @@ fi
 
 NOT_FINISHED=false
 if [ "$PASSWORDS_LEFT" = true ] || [ "$PURGE_FAILED" = true ] \
-    || [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
+    || [ -n "$LOCK_SCREEN_PROBLEM" ] || [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
     NOT_FINISHED=true
     echo ""
     echo "=== Uninstall is NOT finished ==="
@@ -208,6 +230,13 @@ if [ "$PURGE_FAILED" = true ]; then
     echo ""
     echo "Deleting $VAR_DIR, where the face templates are, failed. The error is"
     echo "shown above. Solve the problem and run uninstall.sh --purge again with sudo."
+fi
+
+if [ -n "$LOCK_SCREEN_PROBLEM" ]; then
+    echo ""
+    echo "Removing face unlock from the KDE lock screen failed: $LOCK_SCREEN_PROBLEM."
+    echo "Password unlock is unchanged. Solve the problem and run uninstall.sh again"
+    echo "with sudo, from a complete copy of the repository."
 fi
 
 if [ "${#KEEP_REASONS[@]}" -gt 0 ]; then

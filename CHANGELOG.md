@@ -68,6 +68,13 @@ Three issues combined into a local privilege escalation on a deployed system.
   `pam/login-manager.sh` adds or removes its block in the login manager's PAM
   file, refusing layouts it does not recognise. `deploy.sh` and `uninstall.sh`
   handle both.
+- **Face unlock for the KDE lock screen.** Wake the screen and look at the camera;
+  a typed password works as before. KDE's `kde-face` PAM service asks a small root
+  service, which systemd starts for each scan. `deploy.sh` sets it up where the
+  lock screen supports it and leaves a `kde-face` file it did not create alone.
+  The screen can unlock again right after you lock it while you are still in front
+  of the camera. `sudo rm /etc/pam.d/kde-face` turns it off. Not yet tested on a
+  real lock screen.
 - **KWallet can open after a face login**, if you choose to. `sudo face-wallet
   store` stores your login password, encrypted with the computer's TPM 2, and the
   login module passes it on after a face match. Root can recover that password.

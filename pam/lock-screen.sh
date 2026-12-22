@@ -1,0 +1,135 @@
+#!/bin/bash
+# Adds or removes face unlock for the KDE lock screen.
+#
+#   lock-screen.sh install|remove
+#
+# Exit codes:
+#   0  done
+#   1  failed
+#   3  nothing to do: not supported here, or not installed
+#   4  a kde-face file that authFace did not create was left alone
+#
+# KDE's own `kde` file, which checks the password, is never touched. The PAM file
+# is there only while the socket is: it goes in last and is removed first.
+set -euo pipefail
+export LC_ALL=C
+
+SOURCE="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+UNIT_DIR="/etc/systemd/system"
+UNITS=(face-auth.socket face-auth@.service)
+PAM_FILE="/etc/pam.d/kde-face"
+VENDOR_FILE="/usr/lib/pam.d/kde-face"
+
+NEW_FILE=""
+WANTED_STATUS=0
+
+# As in login-manager.sh: only a deliberate die() may report 3 or 4.
+cleanup() {
+    local status=$?
+    [ -z "$NEW_FILE" ] || rm -f "$NEW_FILE"
+    if [ "$status" -ne 0 ] && [ "$status" -ne "$WANTED_STATUS" ]; then
+        status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+die() {
+    WANTED_STATUS="$1"
+    echo "$2" >&2
+    exit "$1"
+}
+
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
+is_ours() { [ -f "$1" ] && [ ! -L "$1" ] && grep -q '^# authface-created: ' "$1"; }
+
+# replace_file <source> <destination> — atomically, mode 0644.
+replace_file() {
+    NEW_FILE="$(mktemp "$(dirname "$2")/.face-auth.XXXXXX")"
+    cat "$1" >"$NEW_FILE"
+    chmod 0644 "$NEW_FILE"
+    # On disk before the rename, or a power loss could leave an empty file.
+    sync "$NEW_FILE"
+    mv -fT "$NEW_FILE" "$2"
+    NEW_FILE=""
+}
+
+# Does this version of the lock screen look for a kde-face service?
+greeter_supports_face() {
+    local greeter
+    for greeter in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
+                   /usr/lib/*/libexec/kscreenlocker_greet; do
+        [ -f "$greeter" ] || continue
+        # Qt stores the name as UTF-16, so drop the zero bytes. Not grep -q: it
+        # stops reading early, and pipefail would report that as a failure.
+        [ "$(tr -d '\0' <"$greeter" | grep -acF kde-face)" = 0 ] || return 0
+    done
+    return 1
+}
+
+remove_units() {
+    local unit
+    systemctl disable --now face-auth.socket || return 1
+    for unit in "${UNITS[@]}"; do
+        rm -f "$UNIT_DIR/$unit" || return 1
+    done
+    systemctl daemon-reload
+}
+
+install_lock_screen() {
+    local unit
+    greeter_supports_face || die 3 "No KDE lock screen that supports face unlock, skipping."
+    [ -f /etc/pam.d/kde ] || [ -f /usr/lib/pam.d/kde ] \
+        || die 3 "The KDE lock screen has no PAM file, skipping."
+    command -v systemctl >/dev/null && systemctl show -p Version >/dev/null 2>&1 \
+        || die 3 "systemd is not running, skipping the KDE lock screen."
+    if command -v selinuxenabled >/dev/null && selinuxenabled; then
+        die 3 "SELinux is on, which is not supported for the KDE lock screen, skipping."
+    fi
+
+    if exists "$PAM_FILE"; then
+        is_ours "$PAM_FILE" || die 4 "Warning: $PAM_FILE was not created by authFace; leaving it alone."
+    elif exists "$VENDOR_FILE"; then
+        die 4 "Warning: $VENDOR_FILE was not created by authFace; leaving it alone."
+    fi
+
+    for unit in "${UNITS[@]}"; do
+        replace_file "$SOURCE/systemd/$unit" "$UNIT_DIR/$unit"
+    done
+    if ! systemctl daemon-reload || ! systemctl enable --now face-auth.socket; then
+        rm -f "$PAM_FILE"
+        remove_units || true
+        die 1 "face-auth.socket could not be started."
+    fi
+    replace_file "$SOURCE/pam/kde-face" "$PAM_FILE"
+    echo "Created $PAM_FILE"
+}
+
+remove_lock_screen() {
+    local unit foreign="" found=""
+    if is_ours "$PAM_FILE"; then
+        rm "$PAM_FILE"
+        echo "Removed $PAM_FILE"
+        found=1
+    elif exists "$PAM_FILE"; then
+        foreign=1
+    fi
+
+    for unit in "${UNITS[@]}"; do
+        ! exists "$UNIT_DIR/$unit" || found=units
+    done
+    if [ "$found" = units ]; then
+        remove_units || die 1 "face-auth.socket could not be removed from $UNIT_DIR."
+        echo "Removed face-auth.socket"
+    fi
+
+    [ -z "$foreign" ] || die 4 "Note: $PAM_FILE was not created by authFace; leaving it alone."
+    [ -n "$found" ] || die 3 "Face unlock for the KDE lock screen is not installed."
+}
+
+[ "$#" -eq 1 ] || die 1 "Usage: lock-screen.sh install|remove"
+case "$1" in
+    install|remove) "${1}_lock_screen" ;;
+    *) die 1 "Usage: lock-screen.sh install|remove" ;;
+esac

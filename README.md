@@ -13,10 +13,11 @@ By [Peter Falkingham](https://peterfalkingham.com)
 
 - **Face unlock for sudo, lock screen (GNOME/Sway), and `gdm-password`**
 - **Face login for Plasma Login Manager and SDDM** on Arch-family systems — see [Login managers](#login-managers-plasma-login-manager-and-sddm)
+- **Face unlock for the KDE lock screen** — see [KDE lock screen](#kde-lock-screen)
 - **Optional: KWallet opens after a face login** — read the risks in [Opening KWallet after a face login](#opening-kwallet-after-a-face-login) first
 - **~2 seconds** from camera poll to authenticated
 - **Static musl binary** — no dependencies, no runtime
-- **No daemon, no systemd units, no D-Bus**
+- **Nothing runs in the background** — only the KDE lock screen uses a systemd socket, which starts a scan on request
 - **GUI settings panel** (optional GTK4 app) for camera selection and enrollment
 - **Immutable-first** — everything fits in `/usr/local` and `~/.local`, no `/usr` modifications needed
 
@@ -52,7 +53,7 @@ is needed**.
 - **Windows Hello–compatible IR camera support** — raw GREY format, no RGB camera needed
 - **Automatic password fallback** — if face auth fails, times out, or no camera, you can still use your password
 - **Static musl binary** (~20 MB, zero runtime dependencies) — copy to any Linux system
-- **No daemon, no systemd, no D-Bus** — PAM starts `face-auth` through `pam_exec.so`, or through the bundled `pam_authface.so` for login managers. Only the optional KWallet unlock uses a systemd tool, `systemd-creds`
+- **No daemon** — PAM starts `face-auth` through `pam_exec.so`, or through the bundled `pam_authface.so` for login managers. For the KDE lock screen, a systemd socket starts it for each scan. The optional KWallet unlock uses `systemd-creds`
 - **Configurable** via `/etc/face-auth.toml`, `~/.config/face-auth.toml`, or environment variables
 - **Built-in capture timeout** (5s default) — camera hang won't lock you out
 - **GTK4 settings GUI** — select IR camera, adjust threshold, preview live feed, enroll, improve matching, and test face recognition
@@ -110,6 +111,8 @@ The GUI is optional and deployed separately (no GTK dependencies bundled with th
 - Only to open KWallet after a face login: a TPM 2 chip that is turned on,
   `systemd-creds` (part of systemd) and `pam_kwallet5` in the login manager's
   PAM file
+- For the KDE lock screen: systemd, and a Plasma version whose lock screen looks
+  for a `kde-face` PAM service. Not supported where SELinux is on
 - SELinux (Fedora/Bluefin/Silverblue) — deploy script installs policy automatically
 - `policycoreutils` for SELinux policy compilation (installed by default on Fedora)
 - For the GUI: GTK4 + libadwaita runtime libraries (system-installed, not bundled)
@@ -237,6 +240,7 @@ sudo ./deploy.sh
 | Config | Installs default config | `/etc/face-auth.toml` |
 | PAM | Patches PAM service files | Adds `sufficient` `pam_exec.so quiet` to `sudo`, `gdm-password`, `swaylock` |
 | Login managers | Installs the PAM module and its PAM block | `/usr/local/lib/security/pam_authface.so`; `plasmalogin` and `sddm`, whichever is installed |
+| KDE lock screen | Installs a systemd socket, then the PAM file | `face-auth.socket` and `face-auth@.service` in `/etc/systemd/system`; `/etc/pam.d/kde-face`. Skipped where it is not supported |
 | SELinux | Compiles and loads policy | Allows `xdm_t` to mmap camera for lock-screen auth |
 | Storage | Creates embeddings directory | `/var/lib/face-auth/<user>/`, root-owned, directories `0700`, files `0600`. Existing templates and stored passwords are kept |
 
@@ -245,7 +249,8 @@ GDM lock-screen patching is **distro-aware**:
 - **Ubuntu/Debian** — inserts after `#%PAM-1.0`
 
 Each of these PAM files is backed up with a `.face-auth.bak` suffix. For login
-managers, see [below](#login-managers-plasma-login-manager-and-sddm).
+managers, see [below](#login-managers-plasma-login-manager-and-sddm). KDE's own
+lock screen file, `kde`, is not changed.
 
 ### GUI (optional settings panel)
 
@@ -278,7 +283,11 @@ Login passwords stored with `face-wallet` are always deleted, for all users, wit
 or without `--purge`. If that fails, the script lists the files that are left and
 exits with an error. `--gui` leaves them alone.
 
-The login manager blocks are removed next. If one cannot be removed, or another
+Face unlock for the KDE lock screen goes next: the PAM file first, then the
+systemd units. If that fails, the rest is still uninstalled and the script exits
+with an error. A `kde-face` file that authFace did not create stays.
+
+Then the login manager blocks are removed. If one cannot be removed, or another
 file in `/etc/pam.d` still refers to `pam_authface.so`, the module is kept, the
 rest is uninstalled, and the script says what to do and exits with an error.
 
@@ -384,6 +393,18 @@ No `timeout`, `setenv`, or `env_pass` flags are needed — face-auth reads the c
 (not stdin) and takes the account from `PAM_USER`, which `pam_exec` sets. Without
 `PAM_USER` it exits with an error instead of guessing.
 
+**`sudo` does not scan every time.** By default it remembers a successful check,
+by face or password, for about 5 minutes in the same terminal. To make it scan
+every time:
+
+```bash
+echo 'Defaults timestamp_timeout=0' | sudo install -m 0440 /dev/stdin /etc/sudoers.d/face-auth-timeout
+sudo visudo -c   # must report no errors
+```
+
+To undo it: `sudo rm /etc/sudoers.d/face-auth-timeout`. The uninstaller leaves
+this file alone.
+
 ### Login managers (Plasma Login Manager and SDDM)
 
 `deploy.sh` configures `plasmalogin` and `sddm` if they are installed. They use a
@@ -407,7 +428,8 @@ was typed. **At the login screen, leave the password empty and press Enter.**
 - **Arch-family PAM layouts only.** The file must have exactly one
   `auth include system-login` (or `substack`) line. Anything else is left
   unchanged, with a warning.
-- **The KDE lock screen is not covered**, only the login screen.
+- **This covers the login screen only.** The KDE lock screen works differently:
+  see [KDE lock screen](#kde-lock-screen).
 - The account lock (`pam_faillock`), valid shell and `nologin` checks still run
   before the face scan.
 - **When a scan gives no result** (broken camera, no enrolled face, timeout), the
@@ -532,6 +554,62 @@ password. If you stored one, delete it too:
 sudo face-wallet remove
 ```
 
+### KDE lock screen
+
+`deploy.sh` sets this up if the KDE lock screen supports it. Wake the screen and
+look at the camera. You do not have to press Enter.
+
+| On the lock screen | Result |
+|---|---|
+| Key press or mouse movement shows the password box | A scan starts by itself |
+| Face matches | The screen unlocks |
+| No match | KDE starts another scan while the password box is showing |
+| Password typed at any time | Works as before; a running scan does not delay it |
+| Password box fades out, or the screen is unlocked by password | The scan stops and the camera and its infrared light go off |
+| No enrolled face, no camera, or an authFace error | Password only, no message on the lock screen, reason in the journal |
+| Account locked after too many wrong passwords | The face is refused too, as KDE does for fingerprints |
+
+A failed scan never counts as a wrong password.
+
+**Not yet tested on a real lock screen.** The table describes the design. The
+programs and the installer are covered by automated tests only.
+
+**Know the risks:**
+
+- **The screen can unlock again right after you lock it.** If you are still in
+  front of the camera, moving the mouse is enough. Lock it as you leave.
+- **Someone who fools the camera gets in**, as with `sudo` and login. There is no
+  liveness detection: see [Known limitations](#known-limitations).
+
+**To turn it off**, delete the PAM file. This works at once:
+
+```bash
+sudo rm /etc/pam.d/kde-face
+```
+
+Running `sudo ./deploy.sh` turns it on again. To remove the systemd units too, run
+`sudo pam/lock-screen.sh remove` from the repository.
+
+**If it does not work**, look at the log of the scans, and check that the socket
+is active:
+
+```bash
+sudo journalctl -b -u 'face-auth@*'
+systemctl status face-auth.socket
+```
+
+**How it works.** The lock screen runs as you, but only root can read face data.
+So KDE's `kde-face` PAM service runs `face-auth --ask`, which connects to
+`/run/face-auth.sock`. For each connection systemd starts `face-auth --serve` as
+root, in a sandbox, and it exits after one scan. It takes the account from the
+kernel, not from the request, and refuses anyone who does not own the active
+session at this computer, such as someone connected over SSH.
+
+- If `/etc/pam.d/kde-face` or `/usr/lib/pam.d/kde-face` already exists and
+  authFace did not create it, `deploy.sh` leaves it alone and prints a warning.
+- Do not edit `/etc/pam.d/kde-face`: `deploy.sh` replaces it. If you want your own
+  version, delete the `# authface-created` line, and authFace leaves the file alone.
+
 ## Lock Screen Scan Indicator (GNOME Shell extension)
 
 By default the scan is silent: `face-auth` runs headless inside PAM, so the only
@@ -577,7 +655,8 @@ Everything lives in `~/.local/share/gnome-shell/extensions/` — immutable-frien
 
 ```
 PAM (sudo / gdm-password / swaylock via pam_exec.so,
-     plasmalogin / sddm via pam_authface.so when no password was typed)
+     plasmalogin / sddm via pam_authface.so when no password was typed,
+     KDE lock screen via face-auth --ask and a systemd socket)
   │
   ▼
 face-auth (static binary)
@@ -644,6 +723,9 @@ sudo -k; RUST_LOG=face_auth_core=debug,face_auth=debug sudo true
 
 # Check PAM logs
 journalctl | grep -i "pam_exec\|face-auth\|authface"
+
+# KDE lock screen: why a scan gave no result
+sudo journalctl -b -u 'face-auth@*'
 
 # SELinux denials
 journalctl -k | grep face-auth | grep denied
@@ -746,6 +828,7 @@ A user config may only make matching *stricter*. To loosen it, lower
   authentication. See [Configuration](#configuration).
 - **Identity comes from `PAM_USER` only.** `face-auth` refuses to run if PAM
   did not set it, rather than falling back to `USER`, `LOGNAME` or `id -un`.
+  For the KDE lock screen it is the user id the kernel reports for the connection.
 - **Remote sessions are refused.** If `PAM_RHOST` names a non-local host,
   face authentication is declined — the camera is at the console, so otherwise
   whoever is sitting at the desk would authenticate an SSH session.
@@ -760,7 +843,8 @@ A user config may only make matching *stricter*. To loosen it, lower
 - **No rate limiting or lockout for face scans.** Every prompt allows a fresh
   scan window, and a face that does not match is not counted as a failed
   attempt. PAM's own `pam_faildelay`/`pam_tally2` are not wired up. For login
-  managers, an account already locked by `pam_faillock` is refused before the scan.
+  managers and the KDE lock screen, an account already locked by `pam_faillock` is
+  refused before the scan.
 - **`sufficient` bypasses the rest of the auth stack** (sudo, GDM and swaylock;
   for login managers a match skips only `system-login`). A successful match
   satisfies authentication outright; any other `auth` module below the
@@ -802,7 +886,11 @@ authFace/
     desktop file + icon      # App launcher assets
   pam/
     login-manager.sh         # Adds or removes the block for plasmalogin / sddm
+    lock-screen.sh           # Adds or removes face unlock for the KDE lock screen
+    kde-face                 # PAM file for the KDE lock screen
     sudo, swaylock, gdm-password  # Reference pam_exec lines
+  systemd/
+    face-auth.socket, face-auth@.service  # Start a scan for the KDE lock screen
   wallet/
     face-wallet              # Stores the login password for KWallet, encrypted with the TPM
   selinux/
@@ -814,6 +902,7 @@ authFace/
       install-extension.sh
   tests/
     login-manager-test.sh    # Tests for pam/login-manager.sh
+    lock-screen-test.sh      # Tests for pam/lock-screen.sh, in a user namespace
     face-wallet-test.sh      # Tests for wallet/face-wallet, in a user namespace
     deploy-test.sh           # Tests for deploy.sh and uninstall.sh, in a user namespace
   deploy.sh                  # Core auth installer

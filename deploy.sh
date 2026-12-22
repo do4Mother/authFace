@@ -299,11 +299,12 @@ done
 
 # ---- Login managers ----
 LOGIN_CONFIGURED=()
-LOGIN_WARNINGS=()
+# Repeated at the end.
+WARNINGS=()
 
-warn_login() {
+warn() {
     echo "Warning: $1"
-    LOGIN_WARNINGS+=("Warning: $1")
+    WARNINGS+=("Warning: $1")
 }
 
 login_manager_present() {
@@ -346,12 +347,12 @@ if [ -z "$MODULE_PROBLEM" ]; then
         [ -z "$output" ] || echo "$output"
         case "$status" in
             0) LOGIN_CONFIGURED+=("$service") ;;
-            4) warn_login "$service was not configured for face login: $PAM_DIR/$service has an unsupported layout or an edited authFace block. Its password login is unchanged." ;;
-            *) warn_login "$service was not configured for face login: updating $PAM_DIR/$service failed. Its password login is unchanged." ;;
+            4) warn "$service was not configured for face login: $PAM_DIR/$service has an unsupported layout or an edited authFace block. Its password login is unchanged." ;;
+            *) warn "$service was not configured for face login: updating $PAM_DIR/$service failed. Its password login is unchanged." ;;
         esac
     done
 elif login_manager_present; then
-    warn_login "login managers (Plasma Login Manager, SDDM) were skipped: $MODULE_PROBLEM. Their password login is unchanged."
+    warn "login managers (Plasma Login Manager, SDDM) were skipped: $MODULE_PROBLEM. Their password login is unchanged."
     if [ -f "$MODULE" ]; then
         echo "The PAM module from an earlier install stays in place."
     else
@@ -359,7 +360,7 @@ elif login_manager_present; then
         for service in plasmalogin sddm; do
             grep -qsF "$MODULE" "$PAM_DIR/$service" || continue
             bash pam/login-manager.sh remove "$service" \
-                || warn_login "$PAM_DIR/$service refers to $MODULE, which is not installed, and could not be cleaned up. Fix that file by hand, as described above, before logging out."
+                || warn "$PAM_DIR/$service refers to $MODULE, which is not installed, and could not be cleaned up. Fix that file by hand, as described above, before logging out."
         done
     fi
 fi
@@ -417,6 +418,20 @@ if [ -n "$(find "$VAR_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ];
     echo "  sudo rm -rf $VAR_DIR && sudo ./deploy.sh"
 fi
 
+# ---- KDE lock screen ----
+LOCK_SCREEN_CONFIGURED=false
+status=0
+output="$(bash pam/lock-screen.sh install 2>&1)" || status=$?
+# 3: there is no KDE lock screen here that can use it.
+if [ "$status" -ne 3 ]; then
+    [ -z "$output" ] || echo "$output"
+    case "$status" in
+        0) LOCK_SCREEN_CONFIGURED=true ;;
+        4) warn "the KDE lock screen was not configured for face unlock: another program's kde-face PAM file is in place. Its password unlock is unchanged." ;;
+        *) warn "the KDE lock screen was not configured for face unlock: the error is shown above. Its password unlock is unchanged." ;;
+    esac
+fi
+
 # Can a configured login manager open KWallet with a stored password?
 kwallet_possible() {
     local service
@@ -453,8 +468,15 @@ if [ "${#LOGIN_CONFIGURED[@]}" -gt 0 ]; then
     fi
     echo ""
 fi
-if [ "${#LOGIN_WARNINGS[@]}" -gt 0 ]; then
-    printf '%s\n' "${LOGIN_WARNINGS[@]}"
+if [ "$LOCK_SCREEN_CONFIGURED" = true ]; then
+    echo "Face unlock is set up for the KDE lock screen."
+    echo "  Press a key or move the mouse, and look at the camera."
+    echo "  Typing a password works as before. To turn it off:"
+    echo "    sudo rm /etc/pam.d/kde-face"
+    echo ""
+fi
+if [ "${#WARNINGS[@]}" -gt 0 ]; then
+    printf '%s\n' "${WARNINGS[@]}"
     echo ""
 fi
 echo "To uninstall: sudo ./uninstall.sh"

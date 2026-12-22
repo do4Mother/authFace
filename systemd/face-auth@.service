@@ -1,0 +1,31 @@
+[Unit]
+Description=Face scan for the KDE lock screen
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/bin/face-auth --serve
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+RuntimeMaxSec=15
+TimeoutStopSec=3
+RuntimeDirectory=face-auth
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

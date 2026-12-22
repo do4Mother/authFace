@@ -1,0 +1,9 @@
+#%PAM-1.0
+# authface-created: face unlock for the KDE lock screen. Delete this file to turn it off.
+auth      required   pam_shells.so
+auth      requisite  pam_nologin.so
+auth      requisite  pam_faillock.so preauth
+auth      required   pam_exec.so quiet /usr/local/bin/face-auth --ask
+account   include    kde
+password  required   pam_deny.so
+session   include    kde

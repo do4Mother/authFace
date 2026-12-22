@@ -1,0 +1,12 @@
+[Unit]
+Description=Face scans for the KDE lock screen
+
+[Socket]
+ListenStream=/run/face-auth.sock
+SocketMode=0666
+Accept=yes
+MaxConnections=8
+MaxConnectionsPerSource=2
+
+[Install]
+WantedBy=sockets.target

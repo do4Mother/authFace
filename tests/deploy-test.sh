@@ -1,14 +1,15 @@
 #!/bin/bash
 # Tests for deploy.sh and uninstall.sh. Both scripts use fixed paths and need
 # root, so every case runs in its own unprivileged user and mount namespace,
-# with scratch directories mounted over /etc, /usr/local, /usr/share, /var/lib
-# and /usr/lib/pam.d. Nothing reaches the real system, and no root is needed.
+# with scratch directories mounted over /etc, /run, /usr/local, /usr/share,
+# /usr/lib and /var/lib. systemctl is a stub, also at its real path. Nothing
+# reaches the real system, and no root is needed.
 set -euo pipefail
 
 MODULE=/usr/local/lib/security/pam_authface.so
 MUSL_DIR=target/x86_64-unknown-linux-musl/release
 HOST_SO=target/release/libpam_authface.so
-COVERED="/etc /etc/pam.d /usr/local /usr/share /var/lib /usr/lib/pam.d"
+COVERED="/etc /etc/pam.d /etc/systemd/system /run /usr/local /usr/share /var/lib /usr/lib /usr/lib/pam.d"
 
 # Sources are dated 1 January, so an artifact from the 2nd is current and a
 # source from the 3rd makes it stale.
@@ -46,7 +47,7 @@ gdm_fixture() {
 # ---- Inside the namespace ----
 
 cover() {
-    mkdir -p "$BOX"/{etc,etc.work,share,share.work,pam.d,local/bin,local/lib,varlib,vendor,home}
+    mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,run,units,pam.d,local/bin,local/lib,varlib,vendor,home}
     mkdir -p "$BOX/local/share/face-auth"
     # Models already in place, so nothing is downloaded.
     echo stub >"$BOX/local/share/face-auth/w600k_mbf.onnx"
@@ -54,24 +55,34 @@ cover() {
 
     mount -t overlay overlay -o "userxattr,lowerdir=/etc,upperdir=$BOX/etc,workdir=$BOX/etc.work" /etc
     mount -t overlay overlay -o "userxattr,lowerdir=/usr/share,upperdir=$BOX/share,workdir=$BOX/share.work" /usr/share
+    mount -t overlay overlay -o "userxattr,lowerdir=/usr/lib,upperdir=$BOX/lib,workdir=$BOX/lib.work" /usr/lib
+    mkdir -p /usr/lib/pam.d
+    mkdir -p /etc/systemd/system
     mount --bind "$BOX/pam.d" /etc/pam.d
+    mount --bind "$BOX/units" /etc/systemd/system
     mount --bind "$BOX/local" /usr/local
     mount --bind "$BOX/varlib" /var/lib
     mount --bind "$BOX/vendor" /usr/lib/pam.d
+    mount --bind "$BOX/run" /run
+    if [ -e /usr/bin/systemctl ]; then
+        mount --bind "$TOP/tools/systemctl" "$(readlink -f /usr/bin/systemctl)"
+    fi
 }
 
 # The scripts under test must never see a real system directory. Each path has
 # to be a mount point, and a write to it has to land in the scratch directory.
 assert_covered() {
     local pair dir backing
-    for pair in /etc:etc /etc/pam.d:pam.d /usr/local:local /usr/share:share \
-                /var/lib:varlib /usr/lib/pam.d:vendor; do
+    for pair in /etc:etc /etc/pam.d:pam.d /etc/systemd/system:units /usr/local:local /usr/share:share \
+                /var/lib:varlib /usr/lib:lib /usr/lib/pam.d:vendor /run:run; do
         dir="${pair%%:*}" backing="$BOX/${pair#*:}"
         mountpoint -q "$dir" || { echo "ABORT: $dir is not covered"; exit 99; }
         touch "$dir/.authface-test"
         [ -e "$backing/.authface-test" ] || { echo "ABORT: $dir is not the scratch copy"; exit 99; }
         rm "${dir:?}/.authface-test"
     done
+    [ ! -e /usr/bin/systemctl ] || cmp -s /usr/bin/systemctl "$TOP/tools/systemctl" \
+        || { echo "ABORT: the real systemctl is not covered"; exit 99; }
 }
 
 # run <directory> <script> [args...] — sets STATUS, output in $OUT.
@@ -221,6 +232,20 @@ only_faces_left() {
         [ "$(cat "/var/lib/face-auth/$user/embeddings.bin")" = "face of $user" ] \
             || fail "the face of $user was changed"
     done
+}
+
+KDE_FACE=/etc/pam.d/kde-face
+UNITS=/etc/systemd/system
+
+# A KDE lock screen that supports kde-face. Qt keeps the text as UTF-16.
+with_kde_lock_screen() {
+    printf 'k\0d\0e\0-\0f\0a\0c\0e\0' >/usr/lib/kscreenlocker_greet
+    simple_fixture >/usr/lib/pam.d/kde
+}
+
+expect_systemctl() {
+    [ "$(cat "$BOX/systemctl.log" 2>/dev/null)" = "$1" ] \
+        || fail "systemctl was called with: $(cat "$BOX/systemctl.log" 2>/dev/null)"
 }
 
 with_tpm() { touch "$BOX/tpm"; }
@@ -599,7 +624,113 @@ case_reinstall_keeps_stored_password() {
     [ "$(stat -c '%a %u:%g' "$cred")" = "600 0:0" ] || fail "wrong mode or owner"
 }
 
+case_lock_screen_installed_last() {
+    with_kde_lock_screen
+    installed
+    expect_systemctl "daemon-reload pam=no binary=yes
+enable --now face-auth.socket pam=no binary=yes"
+    same "$KDE_FACE" "$REPO/pam/kde-face"
+    said "KDE lock screen"
+    said "sudo rm $KDE_FACE"
+    not_said "warning: .*lock screen"
+}
+
+case_no_kde_lock_screen() {
+    installed
+    absent "$KDE_FACE"
+    absent "$UNITS/face-auth.socket"
+    absent "$BOX/systemctl.log"
+    not_said "KDE lock screen"
+}
+
+case_lock_screen_foreign_file() {
+    with_kde_lock_screen
+    echo "auth required pam_howdy.so" | tee "$KDE_FACE" >"$BOX/before"
+    installed
+    same "$KDE_FACE" "$BOX/before"
+    absent "$UNITS/face-auth.socket"
+    said_times "warning:.*KDE lock screen.*password unlock is unchanged" 2
+}
+
+case_lock_screen_socket_failure() {
+    with_kde_lock_screen
+    touch "$BOX/fail.enable"
+    installed
+    absent "$KDE_FACE"
+    said "systemctl enable broke"
+    said_times "warning:.*KDE lock screen.*password unlock is unchanged" 2
+    not_said "face unlock is set up"
+}
+
 # ---- uninstall.sh ----
+
+case_uninstall_lock_screen() {
+    with_kde_lock_screen
+    snapshot /etc/pam.d /usr/lib/pam.d >"$BOX/before"
+    installed
+    rm "$BOX/systemctl.log"
+    uninstall
+    expect_status 0
+    expect_systemctl "disable --now face-auth.socket pam=no binary=yes
+daemon-reload pam=no binary=yes"
+    absent "$UNITS/face-auth.socket"
+    absent "$UNITS/face-auth@.service"
+    snapshot /etc/pam.d /usr/lib/pam.d >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+}
+
+case_uninstall_lock_screen_foreign_file() {
+    with_kde_lock_screen
+    installed
+    echo "auth required pam_howdy.so" | tee "$KDE_FACE" >"$BOX/before"
+    uninstall
+    expect_status 0
+    same "$KDE_FACE" "$BOX/before"
+    said "$KDE_FACE"
+    said "uninstall complete"
+    absent "$UNITS/face-auth.socket"
+}
+
+case_uninstall_lock_screen_failure() {
+    with_kde_lock_screen
+    installed
+    touch "$BOX/fail.disable"
+    uninstall
+    expect_failure
+    said "uninstall is not finished"
+    said "KDE lock screen"
+    not_said "uninstall complete|was kept"
+    absent "$KDE_FACE"
+    # The rest is still removed.
+    absent /usr/local/bin/face-auth
+
+    rm "$BOX/fail.disable"
+    uninstall
+    expect_status 0
+    absent "$UNITS/face-auth.socket"
+}
+
+case_uninstall_lock_screen_helper_missing() {
+    with_kde_lock_screen
+    installed
+    rm "${REPO:?}/pam/lock-screen.sh"
+    uninstall
+    expect_failure
+    said "uninstall is not finished"
+    said "lock-screen.sh is missing"
+}
+
+case_uninstall_gui_keeps_lock_screen() {
+    with_kde_lock_screen
+    installed
+    rm "$BOX/systemctl.log"
+    snapshot /etc/pam.d "$UNITS" >"$BOX/before"
+    uninstall --gui
+    expect_status 0
+    snapshot /etc/pam.d "$UNITS" >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+    absent "$BOX/systemctl.log"
+}
 
 case_uninstall_round_trip() {
     plasma_fixture >/etc/pam.d/sddm
@@ -879,6 +1010,9 @@ if [ "${1:-}" = --inside ]; then
     fi
     cover
     assert_covered
+    # Whether there is a KDE lock screen is up to each case, not to this computer.
+    find /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
+        /usr/lib/*/libexec/kscreenlocker_greet -delete 2>/dev/null || true
     [ "$3" != probe ] || exit 0
     mkdir -p "$BOX/bin"
     cp -a "$TOP/repo" "$REPO"
@@ -907,13 +1041,38 @@ skip() {
 mkdir "$TOP/probe"
 command -v cargo >/dev/null || skip "cargo is needed to build the PAM module"
 unshare -rm true 2>/dev/null || skip "unprivileged user namespaces are not available"
+
+# The system's tools without the ones whose presence changes what the scripts
+# do. curl fails, so a case that tries to download is noticed.
+mkdir "$TOP/tools"
+for dir in /usr/bin /bin /usr/sbin /sbin; do
+    find "$dir/" -maxdepth 1 ! -type d -exec ln -sf -t "$TOP/tools" {} +
+done
+for tool in cargo rustc podman docker checkmodule semodule_package semodule curl sudo \
+            systemd-analyze systemctl selinuxenabled; do
+    rm -f "${TOP:?}/tools/${tool:?}"
+done
+printf '#!/bin/bash\necho "unexpected download"\nexit 1\n' >"$TOP/tools/curl"
+# Whether there is a TPM is up to each case, not to this computer.
+printf '#!/bin/bash\n[ "$1" = has-tpm2 ] && [ -e "$BOX/tpm" ]\n' >"$TOP/tools/systemd-analyze"
+# Logs each call and what is installed at that moment. "fail.<command>" makes a
+# command fail.
+cat >"$TOP/tools/systemctl" <<'STUB'
+#!/bin/bash
+here() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
+[ "$1" = show ] || echo "$* pam=$(here /etc/pam.d/kde-face) binary=$(here /usr/local/bin/face-auth)" \
+    >>"$BOX/systemctl.log"
+[ ! -e "$BOX/fail.$1" ] || { echo "systemctl $1 broke" >&2; exit 4; }
+STUB
+chmod +x "$TOP/tools/curl" "$TOP/tools/systemd-analyze" "$TOP/tools/systemctl"
+
 inside probe >"$TOP/probe.log" 2>&1 \
     || skip "cannot cover $COVERED in a user namespace: $(tail -n1 "$TOP/probe.log")"
 
 # What these scripts would change if a case escaped its namespace.
 real_system() {
     local path
-    for path in /etc/pam.d /etc/face-auth.toml /usr/local /var/lib/face-auth \
+    for path in /etc/pam.d /etc/systemd/system /etc/face-auth.toml /usr/local /var/lib/face-auth \
                 "$SOURCE/$HOST_SO" "$SOURCE/$MUSL_DIR"; do
         if [ -e "$path" ]; then
             find "$path" -printf '%p %y %m %u:%g %s %T@ %l\n' 2>/dev/null || true
@@ -925,7 +1084,7 @@ real_system() {
 real_system >"$TOP/real.before"
 
 mkdir "$TOP/repo"
-for item in Cargo.toml Cargo.lock README.md crates config pam selinux wallet deploy.sh uninstall.sh; do
+for item in Cargo.toml Cargo.lock README.md crates config pam selinux systemd wallet deploy.sh uninstall.sh; do
     cp -a "$SOURCE/$item" "$TOP/repo/"
 done
 
@@ -934,21 +1093,6 @@ MODULE_TARGET="${CARGO_TARGET_DIR:-$TOP/target}"
 (cd "$TOP/repo" && CARGO_TARGET_DIR="$MODULE_TARGET" cargo build --quiet --release -p pam-authface)
 cp "$MODULE_TARGET/release/libpam_authface.so" "$TOP/module.so"
 find "$TOP/repo" -exec touch -h -d "2026-01-01" {} +
-
-# The system's tools without the ones whose presence changes what the scripts
-# do. curl fails, so a case that tries to download is noticed.
-mkdir "$TOP/tools"
-for dir in /usr/bin /bin /usr/sbin /sbin; do
-    find "$dir/" -maxdepth 1 ! -type d -exec ln -sf -t "$TOP/tools" {} +
-done
-for tool in cargo rustc podman docker checkmodule semodule_package semodule curl sudo \
-            systemd-analyze; do
-    rm -f "${TOP:?}/tools/${tool:?}"
-done
-printf '#!/bin/bash\necho "unexpected download"\nexit 1\n' >"$TOP/tools/curl"
-# Whether there is a TPM is up to each case, not to this computer.
-printf '#!/bin/bash\n[ "$1" = has-tpm2 ] && [ -e "$BOX/tpm" ]\n' >"$TOP/tools/systemd-analyze"
-chmod +x "$TOP/tools/curl" "$TOP/tools/systemd-analyze"
 
 FAILED=0
 CASES="$(compgen -A function case_)"
