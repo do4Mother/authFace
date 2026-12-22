@@ -4,6 +4,7 @@ members = [
     "crates/face-auth",
     "crates/face-enroll",
     "crates/face-auth-gtk",
+    "crates/pam-authface",
 ]
 resolver = "2"
 

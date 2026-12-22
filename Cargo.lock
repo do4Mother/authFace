@@ -1778,6 +1778,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pam-authface"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "pango"
 version = "0.20.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
