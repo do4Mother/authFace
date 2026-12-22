@@ -102,6 +102,8 @@ impl FaceAuth {
         let deadline = Instant::now() + Duration::from_millis(duration_ms);
         let mut frame_num: usize = 0;
         let mut consecutive_errors = 0u32;
+        let mut frames_captured: usize = 0;
+        let mut last_error = None;
         let mut last_reject: Option<FrameQuality> = None;
 
         // Wait out the remainder of the interval without overrunning the window.
@@ -124,13 +126,14 @@ impl FaceAuth {
                     ),
                     None => tracing::debug!(frames = frame_num, "scan window elapsed without a match"),
                 }
-                return Ok(false);
+                return close_window(frames_captured, last_error);
             }
 
             frame_num += 1;
             let frame = match cam.capture_illuminated_frame(self.config.capture_timeout_ms()) {
                 Ok(f) => {
                     consecutive_errors = 0;
+                    frames_captured += 1;
                     f
                 }
                 Err(e) => {
@@ -139,6 +142,7 @@ impl FaceAuth {
                     if consecutive_errors >= 3 {
                         return Err(e);
                     }
+                    last_error = Some(e);
                     nap(deadline);
                     continue;
                 }
@@ -289,6 +293,16 @@ impl FaceAuth {
     }
 }
 
+/// The verdict once the scan window closes without a match. A camera that
+/// failed and never delivered a frame has not rejected anyone, so that is an
+/// error rather than "no match".
+fn close_window(frames_captured: usize, last_error: Option<anyhow::Error>) -> Result<bool> {
+    match last_error {
+        Some(e) if frames_captured == 0 => Err(e),
+        _ => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +312,27 @@ mod tests {
         let config = FaceAuthConfig::default();
         assert_eq!(config.threshold(), 0.6);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn window_with_only_failed_captures_returns_the_error() {
+        let result = close_window(0, Some(anyhow::anyhow!("Capture timed out after 5000ms")));
+        assert_eq!(result.unwrap_err().to_string(), "Capture timed out after 5000ms");
+    }
+
+    #[test]
+    fn window_with_frames_and_a_later_error_is_no_match() {
+        let result = close_window(4, Some(anyhow::anyhow!("short frame")));
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn window_with_frames_and_no_error_is_no_match() {
+        assert!(!close_window(4, None).unwrap());
+    }
+
+    #[test]
+    fn window_with_no_capture_attempt_is_no_match() {
+        assert!(!close_window(0, None).unwrap());
     }
 }

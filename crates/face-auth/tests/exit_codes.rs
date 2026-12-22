@@ -24,8 +24,17 @@ fn unknown_user_is_a_setup_error() {
 
 #[test]
 fn remote_session_is_declined() {
-    assert_eq!(
-        exit_code(&[("PAM_USER", "root"), ("PAM_RHOST", "203.0.113.5")]),
-        Some(2)
-    );
+    let output = Command::new(env!("CARGO_BIN_EXE_face-auth"))
+        .env_clear()
+        .envs([
+            ("PAM_USER", "root"),
+            ("PAM_RHOST", "203.0.113.5"),
+            ("RUST_LOG", "info"),
+        ])
+        .output()
+        .expect("run face-auth");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("remote session"), "{stderr}");
 }
