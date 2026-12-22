@@ -27,15 +27,6 @@ fi
 
 ACTUAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
 
-# ---- Undo any previous partial setup ----
-echo "Cleaning up any previous partial setup..."
-
-for service in sudo swaylock gdm-password; do
-    if [ -f "$PAM_DIR/$service" ]; then
-        sed -i '/pam_exec\.so.*face-auth/d' "$PAM_DIR/$service" 2>/dev/null || true
-    fi
-done
-
 # ---- Build ----
 MUSL_TARGET="x86_64-unknown-linux-musl"
 ARTIFACT_DIR="target/$MUSL_TARGET/release"
@@ -280,6 +271,10 @@ for service in sudo swaylock gdm-password; do
         echo "Warning: $conf not found, skipping"
         continue
     fi
+    # Our line from an earlier install goes first, so the backup never has it.
+    # Not before this point: a build or download that fails must leave a
+    # working setup alone.
+    sed -i '/pam_exec\.so.*face-auth/d' "$conf" 2>/dev/null || true
     cp "$conf" "$conf.face-auth.bak"
 
     if [ "$service" = "gdm-password" ] && grep -q "pam_selinux_permit\.so" "$conf"; then
@@ -308,6 +303,16 @@ LOGIN_WARNINGS=()
 warn_login() {
     echo "Warning: $1"
     LOGIN_WARNINGS+=("Warning: $1")
+}
+
+login_manager_present() {
+    local service dir
+    for service in plasmalogin sddm; do
+        for dir in "$PAM_DIR" /usr/lib/pam.d; do
+            [ ! -e "$dir/$service" ] || return 0
+        done
+    done
+    return 1
 }
 
 # A login process may have the installed module mapped, so the new one is
@@ -344,7 +349,7 @@ if [ -z "$MODULE_PROBLEM" ]; then
             *) warn_login "$service was not configured for face login: updating $PAM_DIR/$service failed. Its password login is unchanged." ;;
         esac
     done
-else
+elif login_manager_present; then
     warn_login "login managers (Plasma Login Manager, SDDM) were skipped: $MODULE_PROBLEM. Their password login is unchanged."
     if [ -f "$MODULE" ]; then
         echo "The PAM module from an earlier install stays in place."

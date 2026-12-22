@@ -39,6 +39,10 @@ simple_fixture() {
     printf '#%%PAM-1.0\nauth\t\tinclude\t\tsystem-auth\naccount\t\tinclude\t\tsystem-auth\n'
 }
 
+gdm_fixture() {
+    printf '#%%PAM-1.0\nauth [success=done ignore=ignore default=bad] pam_selinux_permit.so\nauth substack password-auth\n'
+}
+
 # ---- Inside the namespace ----
 
 cover() {
@@ -131,6 +135,7 @@ with_cargo() {
 echo "$*" >>"$BOX/cargo.log"
 case "$*" in
     *musl*)
+        [ ! -e "$BOX/binaries-build-fails" ] || exit 101
         mkdir -p target/x86_64-unknown-linux-musl/release
         for bin in face-auth face-enroll; do
             echo "rebuilt $bin" >"target/x86_64-unknown-linux-musl/release/$bin"
@@ -172,6 +177,24 @@ installed() {
     deploy
     expect_status 0
     has_block plasmalogin
+}
+
+# installed, with a face line in sudo, swaylock and gdm-password, and what
+# /etc/pam.d looks like in $BOX/pam.before.
+unlock_installed() {
+    local service
+    simple_fixture >/etc/pam.d/swaylock
+    gdm_fixture >/etc/pam.d/gdm-password
+    installed
+    for service in sudo swaylock gdm-password; do
+        grep -q "pam_exec.so.*face-auth" "/etc/pam.d/$service" || fail "no face line in $service"
+    done
+    snapshot /etc/pam.d >"$BOX/pam.before"
+}
+
+pam_unchanged() {
+    snapshot /etc/pam.d >"$BOX/pam.after"
+    same "$BOX/pam.before" "$BOX/pam.after"
 }
 
 edit_block() {
@@ -365,28 +388,96 @@ $MODULE_BUILD"
 }
 
 case_stale_binaries_no_cargo() {
-    prebuilt_binaries
-    prebuilt_module
+    unlock_installed
     change_source
-    snapshot /etc/pam.d /usr/local >"$BOX/before"
+    snapshot /usr/local >"$BOX/before"
     deploy
     expect_failure
     said "older than the sources"
     said "pacman -S --needed rust rust-musl musl"
-    snapshot /etc/pam.d /usr/local >"$BOX/after"
+    pam_unchanged
+    snapshot /usr/local >"$BOX/after"
     same "$BOX/before" "$BOX/after"
 }
 
-case_stale_module_no_cargo() {
+case_failed_build_keeps_pam() {
+    unlock_installed
+    with_cargo
+    touch "$BOX/binaries-build-fails"
+    change_source
+    deploy
+    expect_failure
+    said "build failed"
+    pam_unchanged
+}
+
+case_failed_download_keeps_pam() {
+    unlock_installed
+    rm /usr/local/share/face-auth/w600k_mbf.onnx
+    deploy
+    expect_failure
+    said "download failed"
+    pam_unchanged
+}
+
+case_failed_checksum_keeps_pam() {
+    unlock_installed
+    rm /usr/local/share/face-auth/version-slim-320.onnx
+    mkdir "$REPO/models"
+    echo "wrong model" >"$REPO/models/version-slim-320.onnx"
+    deploy
+    expect_failure
+    said "checksum mismatch"
+    pam_unchanged
+}
+
+case_backups_never_contain_our_line() {
+    local service
+    unlock_installed
+    deploy
+    expect_status 0
+    pam_unchanged
+    simple_fixture >"$BOX/simple"
+    gdm_fixture >"$BOX/gdm"
+    same /etc/pam.d/sudo.face-auth.bak "$BOX/simple"
+    same /etc/pam.d/swaylock.face-auth.bak "$BOX/simple"
+    same /etc/pam.d/gdm-password.face-auth.bak "$BOX/gdm"
+    for service in sudo swaylock gdm-password; do
+        [ "$(grep -c "pam_exec.so.*face-auth" "/etc/pam.d/$service")" -eq 1 ] \
+            || fail "expected one face line in $service"
+    done
+}
+
+case_no_warning_without_login_manager() {
+    rm /usr/lib/pam.d/plasmalogin
     prebuilt_binaries
-    prebuilt_module
+    deploy
+    expect_status 0
+    not_said "login manager|plasmalogin|sddm"
+}
+
+# Only a file in /etc/pam.d, no packaged one.
+case_warning_with_etc_file_only() {
+    rm /usr/lib/pam.d/plasmalogin
+    plasma_fixture >/etc/pam.d/sddm
+    prebuilt_binaries
+    deploy
+    expect_status 0
+    said_times "warning.*login manager" 2
+}
+
+case_stale_module_no_cargo() {
+    installed
+    snapshot /etc/pam.d /usr/local/lib >"$BOX/before"
     touch -d "2025-12-01" "$REPO/$HOST_SO"
     deploy
     expect_status 0
     said "older than the sources"
     said_times "warning.*login manager" 2
-    absent "$MODULE"
-    absent /etc/pam.d/plasmalogin
+    same "$MODULE" "$TOP/module.so"
+    has_block plasmalogin
+    snapshot /etc/pam.d /usr/local/lib >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
 }
 
 case_unsupported_layout() {
@@ -504,6 +595,38 @@ case_uninstall_symlinked_reference() {
     present "$MODULE"
     said "/etc/pam.d/mylocker"
     not_said "/etc/pam.d/dangling"
+}
+
+case_uninstall_unrelated_symlink() {
+    installed
+    plasma_fixture >"$BOX/linked"
+    ln -s "$BOX/linked" /etc/pam.d/sddm
+    uninstall
+    expect_status 0
+    absent "$MODULE"
+    absent /etc/pam.d/plasmalogin
+    [ -L /etc/pam.d/sddm ] || fail "the symlink was replaced"
+    plasma_fixture | cmp -s - "$BOX/linked" || fail "the linked file was changed"
+}
+
+case_uninstall_dangling_symlink() {
+    installed
+    ln -s /nonexistent /etc/pam.d/sddm
+    uninstall
+    expect_status 0
+    absent "$MODULE"
+}
+
+case_uninstall_symlinked_login_manager_with_block() {
+    installed
+    cp /etc/pam.d/plasmalogin "$BOX/linked"
+    ln -s "$BOX/linked" /etc/pam.d/sddm
+    uninstall
+    expect_failure
+    present "$MODULE"
+    said "$MODULE was kept"
+    said "/etc/pam.d/sddm"
+    absent /etc/pam.d/plasmalogin
 }
 
 case_uninstall_nothing_installed() {

@@ -93,6 +93,10 @@ Three issues combined into a local privilege escalation on a deployed system.
   "IR" or "infrared"; the device must still open as GREY.
 - **A dead camera was reported as a rejected face.** A scan that never received
   a frame ended as "no match"; it is now a setup error.
+- **A failed upgrade turned off face unlock.** `deploy.sh` removed its lines from
+  `sudo`, `swaylock` and `gdm-password` before building, so a failed build,
+  download or checksum left them without face unlock. The lines are now replaced
+  only once everything else is installed.
 - **The lock-screen indicator never appeared.** The extension tested
   `Main.sessionMode.currentMode === 'lock'`, but GNOME has no such mode — the
   shield is `lock-screen` and the unlock prompt is `unlock-dialog`. It also

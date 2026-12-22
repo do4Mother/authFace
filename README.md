@@ -234,7 +234,7 @@ sudo ./deploy.sh
 | PAM | Patches PAM service files | Adds `sufficient` `pam_exec.so quiet` to `sudo`, `gdm-password`, `swaylock` |
 | Login managers | Installs the PAM module and its PAM block | `/usr/local/lib/security/pam_authface.so`; `plasmalogin` and `sddm`, whichever is installed |
 | SELinux | Compiles and loads policy | Allows `xdm_t` to mmap camera for lock-screen auth |
-| Storage | Creates embeddings directory | `/var/lib/face-auth/<user>/` with sticky bit |
+| Storage | Creates embeddings directory | `/var/lib/face-auth/<user>/`, root-owned, directories `0700`, templates `0600` |
 
 GDM lock-screen patching is **distro-aware**:
 - **Fedora/Bluefin/Silverblue** — inserts after `pam_selinux_permit.so`
@@ -373,7 +373,8 @@ If it fails (no match, no camera, timeout), PAM falls through to password prompt
 `quiet` suppresses PAM chatter on the lock screen so the unlock UI stays clean.
 
 No `timeout`, `setenv`, or `env_pass` flags are needed — face-auth reads the camera
-(not stdin) and resolves `PAM_USER` via its own fallback chain.
+(not stdin) and takes the account from `PAM_USER`, which `pam_exec` sets. Without
+`PAM_USER` it exits with an error instead of guessing.
 
 ### Login managers (Plasma Login Manager and SDDM)
 
@@ -420,6 +421,20 @@ sudo pam/login-manager.sh remove plasmalogin   # or: sddm
 
 This restores the login manager's original PAM setup and leaves the rest of
 authFace installed.
+
+If the command says the authFace block was edited, it changes nothing. Remove the
+block by hand:
+
+1. Open the file as root, for example `sudo nano /etc/pam.d/plasmalogin`.
+2. Find the line `# authface-begin (original: ...)`. The text after `original: `,
+   without the closing parenthesis, is the line authFace replaced, normally
+   `auth        include     system-login`.
+3. Move any lines of your own out of the block.
+4. Delete everything from `# authface-begin` to `# authface-end`, including both
+   markers, and put the original line in its place.
+5. Check that `grep authface /etc/pam.d/plasmalogin` shows at most a
+   `# authface-created` comment, which is harmless. Then log in with your password
+   to test it, before you log out of the TTY.
 
 ## Lock Screen Scan Indicator (GNOME Shell extension)
 
@@ -664,7 +679,7 @@ authFace/
         storage.rs           # Binary embedding I/O (versioned, atomic, 0600)
         user.rs              # NSS lookup + username validation
         verify.rs            # Cosine similarity
-    face-auth/               # PAM binary (stdin-less, PAM_USER fallback)
+    face-auth/               # PAM binary (stdin-less, requires PAM_USER)
     face-enroll/             # Enrollment CLI
     pam-authface/            # PAM module for login managers (runs face-auth)
     face-auth-gtk/           # GTK4 settings GUI

@@ -68,15 +68,21 @@ fi
 # The PAM files are cleaned before anything is deleted, and the module is only
 # deleted once nothing in /etc/pam.d mentions it.
 
-# Files in /etc/pam.d that mention the module, through symlinks too. A file
-# that cannot be read counts as one that does.
+# Does this file mention the module? One that cannot be read counts as if it
+# does; a missing one, or a dangling symlink, does not.
+mentions_module() {
+    local status=0
+    [ -f "$1" ] || return 1
+    grep -qF "$(basename "$MODULE")" "$1" || status=$?
+    [ "$status" -ne 1 ]
+}
+
+# Files in /etc/pam.d that mention the module, through symlinks too.
 module_references() {
-    local file status
+    local file
     [ -d "$PAM_DIR" ] || return 0
     find -L "$PAM_DIR" -type f -print0 | while IFS= read -r -d '' file; do
-        status=0
-        grep -qF "$(basename "$MODULE")" "$file" || status=$?
-        [ "$status" -eq 1 ] || echo "$file"
+        ! mentions_module "$file" || echo "$file"
     done
 }
 
@@ -84,6 +90,10 @@ KEEP_REASONS=()
 if [ -f "$LOGIN_MANAGER" ]; then
     echo "Removing face login from the login managers..."
     for service in plasmalogin sddm; do
+        # login-manager.sh refuses every symlink, even one without our block.
+        if [ -L "$PAM_DIR/$service" ] && ! mentions_module "$PAM_DIR/$service"; then
+            continue
+        fi
         status=0
         output="$(bash "$LOGIN_MANAGER" remove "$service" 2>&1)" || status=$?
         # 3: nothing to remove.
