@@ -1,6 +1,7 @@
 # KDE face unlock, step 3: lock screen
 
-Status: approved 2026-12-22
+Status: approved 2026-12-22. Changed the same day, also approved: KDE's fingerprint
+slot instead of `kde-face`, see "Which KDE method".
 
 ## Intent
 
@@ -20,7 +21,8 @@ Reference machine: CachyOS, Plasma 6.8.4, kscreenlocker 6.8.4, systemd 262.
 | No match | KDE starts another scan while the password box is showing |
 | Password typed at any time | Works as before; a running scan does not delay it |
 | Password box fades out, or the screen is unlocked by password | The scan stops and the camera and its infrared light go off |
-| No enrolled face, no camera, or an authFace error | Password only, no message on the lock screen, reason in the journal |
+| No enrolled face, no camera, or an authFace error | Password only, no error on the lock screen, reason in the journal |
+| The hint under the password box | KDE's own text, "(or scan your fingerprint on the reader)", although it is the face that is scanned |
 | Account locked after too many wrong passwords | The face is refused too, as KDE does for fingerprints |
 
 A failed scan never counts as a wrong password.
@@ -50,12 +52,29 @@ fools the camera gets in.
 - **C. Face data readable by the user.** Rejected: any program of the user could
   copy or replace it.
 
+## Which KDE method
+
+The first version used KDE's `kde-face` service. The final review and the source
+of kscreenlocker 6.8.4 showed that this cannot give the behaviour above:
+
+- `kde-face` is off unless `[Authenticators] Face=true` is set, and it is a
+  button that replaces the password box instead of running beside it. KDE
+  remembers it, so the next lock starts without the password box.
+- Only `kde-fingerprint` runs beside the password. It starts when the password
+  box shows, KDE restarts it about once a second after a failure, and a typed
+  password ends it.
+
+The user chose the fingerprint slot, knowing that the hint names a fingerprint
+and that a fingerprint reader cannot be used for unlocking at the same time.
+KDE gives up on the method for the rest of that lock after more than three
+failures less than 2 seconds apart, which the 5 second wait below avoids.
+
 ## Design
 
-KDE's lock screen already looks for a PAM service named `kde-face`. It runs as
-the user, starts when the password box shows, and tries again after a failure.
+KDE's lock screen runs the PAM service `kde-fingerprint` as the user. A file in
+`/etc/pam.d` takes precedence over the one KDE ships in `/usr/lib/pam.d`.
 
-    lock screen -> PAM kde-face -> face-auth --ask        (user)
+    lock screen -> PAM kde-fingerprint -> face-auth --ask (user)
                                         | /run/face-auth.sock
                                    face-auth --serve      (root, one per request)
 
@@ -80,16 +99,18 @@ closed connection, a timeout or an unknown answer all count as failure. After
 "no verdict" it waits 5 seconds before exiting, so that a missing camera does
 not make KDE restart the scan every second.
 
-**PAM.** `/etc/pam.d/kde-face` contains `pam_shells`, `pam_nologin`,
+**PAM.** `/etc/pam.d/kde-fingerprint` contains `pam_shells`, `pam_nologin`,
 `pam_faillock preauth`, then `face-auth --ask` through `pam_exec`, all required
 to succeed. Its other sections follow KDE's own `kde` file. The `kde` file that
 handles the password is not touched.
 
-**Installer.** `deploy.sh` installs this only where the KDE lock screen supports
-`kde-face` and systemd is running. The PAM file goes in last, after the socket
-is active. An existing `kde-face` file that authFace did not create is left
-alone and reported. `uninstall.sh` removes the PAM file first, then the units.
-`sudo rm /etc/pam.d/kde-face` turns the feature off at once.
+**Installer.** `deploy.sh` installs this only where the KDE lock screen has the
+fingerprint slot and systemd is running. The PAM file goes in last, after the
+socket is active. It refuses, with a message, if fingerprint software (`fprintd`
+or its PAM module) is installed, or if `/etc/pam.d/kde-fingerprint` exists and
+authFace did not create it. KDE's file in `/usr/lib/pam.d` is never touched, so
+removing ours restores it. `uninstall.sh` removes the PAM file first, then the
+units. `sudo rm /etc/pam.d/kde-fingerprint` turns the feature off at once.
 
 ## Testing
 
@@ -102,9 +123,9 @@ alone and reported. `uninstall.sh` removes the PAM file first, then the units.
   camera, typed password, password during a scan, light off afterwards, resume
   from suspend.
 
-Not yet confirmed: that Plasma 6.8.4 closes the lock screen without another key
-press after a match, and that it ends a running scan when a password unlocks
-first. Both are checked first on the laptop. If either fails, the design comes
+Read in KDE's source but not yet seen on the laptop: that Plasma 6.8.4 closes the
+lock screen without another key press after a match, and that it ends a running
+scan when a password unlocks first. Both are checked first on the laptop. If either fails, the design comes
 back to the user before anything is worked around.
 
 ## Builder's calls

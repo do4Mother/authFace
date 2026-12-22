@@ -193,6 +193,30 @@ session   include    kde
 - [ ] **Step 5: Run** all four test scripts, then `cargo test --workspace --exclude face-auth-gtk`. Expected: pass.
 - [ ] **Step 6: Commit** `feat: install face unlock for the KDE lock screen`
 
+### Task 3b: Use KDE's fingerprint slot (added after the final review)
+
+`kde-face` is off by default and replaces the password box; see "Which KDE method" in the spec. Tasks 1 and 2 stay as they are. Where this section and Task 3 differ, this section applies.
+
+**Files:**
+- Rename: `pam/kde-face` to `pam/kde-fingerprint` (same auth, account, password and session lines; first comment says that it scans the face, that it takes the place of KDE's fingerprint method, and that deleting the file turns it off)
+- Modify: `pam/lock-screen.sh`, `deploy.sh`, `uninstall.sh`, `tests/lock-screen-test.sh`, `tests/deploy-test.sh`, `crates/face-auth/tests/ask.rs`, `README.md`, `CHANGELOG.md`
+
+- [ ] **Step 1: Change the tests first**
+
+| Test | Assertions |
+|---|---|
+| all existing cases | same behaviour with `/etc/pam.d/kde-fingerprint`; nothing named `kde-face` is ever written |
+| `vendor_file_is_normal` | KDE's own `/usr/lib/pam.d/kde-fingerprint` does not block the install, is unchanged after install and uninstall, and is in effect again after uninstall |
+| `foreign_file_blocks` | a `kde-fingerprint` in `/etc/pam.d` without our marker (as Fedora packages it), or a symlink: exit 4, unchanged, clear warning, deploy succeeds |
+| `fingerprint_software_blocks` | `pam_fprintd.so` in a PAM module directory, or `net.reactivated.Fprint.service` in `/usr/share/dbus-1/system-services`: exit 4, nothing written, message says why; an earlier install of ours stays as it is and the message says how to free the slot |
+| `skips_without_support` | the greeter does not contain `kde-fingerprint`: exit 3 with a reason |
+
+- [ ] **Step 2: Run them.** Expected: the changed cases fail.
+- [ ] **Step 3: Implement.** Search the greeter for `kde-fingerprint` the way `kde-face` is searched now.
+- [ ] **Step 4: Docs.** README and CHANGELOG describe this behaviour, including the misleading hint, the fingerprint reader limit and what to do when one is added later. Also state: the session check is by user, so the same user over SSH can start a scan and learn its result, but not unlock anything; and `scan_duration_ms` above about 10 s is cut off by the 15 s limit.
+- [ ] **Step 5:** In `crates/face-auth/tests/ask.rs`, print the "SKIPPED" message on every skip path.
+- [ ] **Step 6: Run** the lock screen and deploy tests, and `cargo test -p face-auth`. Commit `fix: use KDE's fingerprint slot for face unlock`.
+
 ### Task 4: On the laptop, with the user
 
 - [ ] **Step 1:** The user runs `sudo ./deploy.sh`. Check the socket is active, `face-auth --ask` exits 0 with a face in view, and time it. Then `systemd-analyze security face-auth@.service`.
