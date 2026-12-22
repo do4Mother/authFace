@@ -583,8 +583,15 @@ After a lockout, or if the `face-auth` program is missing, KDE stops trying your
 until the next time the screen locks. Your password still works, once a lockout is
 over.
 
-**Not yet tested on a real lock screen.** The table describes the design. The
-programs and the installer are covered by automated tests only.
+**Do not press Enter to start a scan.** It starts by itself; move the mouse or press
+Shift. On the lock screen, unlike the login screen, KDE counts Enter on an empty box
+as a wrong password. By default, three of those within 15 minutes lock the account for
+10 minutes, for your face too.
+
+**Tested on one laptop so far:** Plasma 6.8.4 on CachyOS, in the lock screen's own test
+mode (`kscreenlocker_greet --testing`). A face match closed it, and a covered camera
+did not. Not checked there: a real lock, a typed password during a scan, waking from
+sleep and switching users.
 
 **Know the risks:**
 
@@ -611,8 +618,8 @@ sudo rm /etc/pam.d/kde-fingerprint
 ```
 
 KDE's own file in `/usr/lib/pam.d` then applies again. Running `sudo ./deploy.sh`
-turns face unlock on again, unless fingerprint software is installed. To remove the systemd units too, run
-`sudo pam/lock-screen.sh remove` from the repository.
+turns face unlock on again, unless fingerprint software is installed. To remove the
+systemd units too, run `sudo pam/lock-screen.sh remove` from the repository.
 
 **If it does not work**, look at the log of the scans, and check that the socket
 is active:
