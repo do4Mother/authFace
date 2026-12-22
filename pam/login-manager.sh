@@ -54,6 +54,10 @@ usage() {
 # What goes between the markers, both to write it and to recognise it.
 # If this ever changes, also recognise the old body in strip_block, or upgrades
 # will be refused as edited.
+#
+# With `substack`, a failed password no longer stops the stack as the vendor's
+# `include` does: later auth modules such as pam_kwallet5 still run. The login
+# fails all the same.
 block_body() {
     cat <<'BLOCK'
 auth        requisite   pam_nologin.so

@@ -51,6 +51,9 @@ detector_threshold = 0.5
 # How long the face scan window lasts, in milliseconds (500 - 30000, default 5000).
 # The scanner keeps capturing and checking frames until this elapses or a match
 # is found, like Windows Hello.
+#
+# Login managers (Plasma Login Manager, SDDM) need 10000 or less: their PAM
+# module stops face-auth after 15 seconds, which includes loading the models.
 scan_duration_ms = 5000
 
 # Extra delay between capture attempts within a scan window, in milliseconds

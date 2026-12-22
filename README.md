@@ -299,7 +299,7 @@ narrowing overlay:
 |-----|--------------------|
 | `threshold`, `detector_threshold` | Honoured only if **>= the system value**. A lower number is ignored. |
 | `device` | Honoured only if the path is a real IR capture device on this machine (IR-looking sysfs name, opens as GREY). |
-| `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. |
+| `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. Login managers need `scan_duration_ms` of 10000 or less. |
 | `model_path`, `detector_model_path`, `embeddings_dir` | **Ignored** — system policy only. |
 
 This is what stops code running as you — which does not know your password —
@@ -388,7 +388,7 @@ was typed. **At the login screen, leave the password empty and press Enter.**
 | Empty password, face matches | Logged in |
 | Empty password, no match | Rejected. Try again or type the password. Not counted as a failed attempt |
 | Empty password, camera covered or no face in view | Same as no match |
-| Empty password, camera broken or no face enrolled | The empty password goes to the password check, so it can count as a failed attempt in `pam_faillock` |
+| Empty password, camera broken or no face enrolled | Rejected. Type the password. Not counted as a failed attempt, except as described below |
 
 - **Not yet tested on a real login screen.** The scripts and the module are
   covered by automated tests only. For the first login, keep a root shell open
@@ -401,6 +401,20 @@ was typed. **At the login screen, leave the password empty and press Enter.**
 - **The KDE lock screen is not covered**, only the login screen.
 - The account lock (`pam_faillock`), valid shell and `nologin` checks still run
   before the face scan.
+- **When a scan gives no result** (broken camera, no enrolled face, timeout), the
+  module looks up whether the account has a password. If it has none, or its
+  entry in `/etc/shadow` is missing or cannot be read, the empty password goes to
+  the password check. `pam_faillock` then counts it if it is refused, and by
+  default three failures lock the account for 10 minutes.
+- **A face match does not clear earlier failures.** Wrong passwords already
+  counted by `pam_faillock` stay counted until a password login succeeds or they
+  expire.
+- **Keep `scan_duration_ms` at 10000 or less.** The module stops `face-auth` after
+  15 seconds, so a longer scan can end without a result.
+- **Avoid enrolling root.** Root can log in by face only if someone enrols a face
+  for it, which would make a face match enough for full control of the system.
+- Each scan writes one line to the system log: match, no match, or no result and
+  why.
 
 **Do not edit the lines between `# authface-begin` and `# authface-end`.** An
 edited block is refused by both the installer and the uninstaller, so that your
@@ -502,7 +516,7 @@ face-auth (static binary)
 |---|---|---|---|
 | 0 | Match | Authenticated | Authenticated |
 | 1 | The scan finished without a match | Password prompt | Rejected, try again |
-| 2 | Setup error (camera, model, config, no enrolled face) or declined remote session | Password prompt | Password check |
+| 2 | Setup error (camera, model, config, no enrolled face) or declined remote session | Password prompt | Rejected, or the password check if the account is not known to have a password |
 
 ## Model
 
