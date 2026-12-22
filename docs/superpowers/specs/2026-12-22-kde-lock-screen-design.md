@@ -1,6 +1,6 @@
 # KDE face unlock, step 3: lock screen
 
-Status: waiting for approval
+Status: approved 2026-12-22
 
 ## Intent
 
