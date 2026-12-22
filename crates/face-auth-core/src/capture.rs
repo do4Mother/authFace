@@ -3,6 +3,7 @@ use nix::sys::stat::Mode;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use libc::{c_void, mmap, munmap, pollfd, PROT_READ, MAP_SHARED, MAP_FAILED, POLLIN};
 use anyhow::Result;
+use crate::illuminator::Illuminator;
 
 // Correct ioctl numbers from kernel headers (x86_64)
 // NOTE: This module is x86_64-only. ioctl numbers and struct layouts are ABI-dependent.
@@ -128,6 +129,8 @@ pub struct Camera {
     width: u32,
     height: u32,
     stream_on: bool,
+    /// Held while streaming. Dropping it switches the light setting back.
+    illuminator: Option<Illuminator>,
 }
 
 unsafe impl Send for Camera {}
@@ -219,11 +222,14 @@ impl Camera {
             buffers.push(MappedBuffer { ptr, length });
         }
 
-        Ok(Self { fd, buffers, width, height, stream_on: false })
+        Ok(Self { fd, buffers, width, height, stream_on: false, illuminator: None })
     }
 
     pub fn capture_frame(&mut self, timeout_ms: i32) -> Result<IrFrame> {
         if !self.stream_on {
+            if self.illuminator.is_none() {
+                self.illuminator = Illuminator::enable(self.fd.as_raw_fd());
+            }
             // Queue every buffer before streaming, so the driver always has
             // somewhere to write and never has to drop a frame.
             for index in 0..self.buffers.len() as u32 {
@@ -342,6 +348,8 @@ impl Camera {
             let _ = ioctl(self.fd.as_raw_fd(), VIDIOC_STREAMOFF, &stream_type as *const _ as *mut c_void);
             self.stream_on = false;
         }
+        // Also when streaming never started. The descriptor is still open here.
+        self.illuminator = None;
     }
 }
 

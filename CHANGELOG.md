@@ -87,6 +87,12 @@ Three issues combined into a local privilege escalation on a deployed system.
 
 ### Fixed
 
+- **The infrared light now turns on for Windows Hello cameras that wait to be
+  asked.** Windows switches it on through a UVC control that Linux leaves alone,
+  so such a camera worked from daylight only. Capture now selects alternating
+  illumination and restores the setting afterwards. Enrol again if you enrolled
+  without the light.
+
 - **IR cameras with long names were not detected.** V4L2 cuts names off at 31
   characters, so "Integrated Camera: Integrated IR" arrives as "...Integrated I"
   and did not match. A name of exactly that length may now end in the start of

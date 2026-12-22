@@ -600,7 +600,13 @@ cargo run --example frame-stats
 On the reference ASUS sensor the lit frames mean 71–237 (of 255) and the unlit
 ones 2–5, strictly alternating at 15 fps. authFace captures frames in pairs and
 keeps the brighter, so this is handled — but if `frame-stats` shows *every*
-frame dark, the illuminator is not firing and no amount of software will help.
+frame dark, the illuminator is not firing.
+
+Some cameras keep the illuminator off until the host asks for it, as Windows
+does for every face login. authFace makes the same request (Microsoft's UVC face
+authentication control) while it captures, and restores the setting afterwards.
+A camera without that control is used as it is. If you enrolled before this was
+added, enrol again: those templates were made from daylight alone.
 
 A dark frame is worse than useless: histogram equalisation stretches its narrow
 range across the full scale and turns sensor noise into a high-contrast grey
@@ -687,6 +693,7 @@ authFace/
         config.rs            # Layered config + narrowing overlay for PAM + per-user load
         detector.rs          # Face detection (RetinaFace-based ONNX model)
         error.rs             # Error types
+        illuminator.rs       # Turns on the IR light of Windows Hello cameras
         inference.rs         # tract-onnx model loading + encoding
         lib.rs               # FaceAuth struct, auth + enroll + scan
         preprocess.rs        # Histogram equalize, resize, normalize

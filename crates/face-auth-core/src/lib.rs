@@ -2,6 +2,7 @@ pub mod capture;
 pub mod config;
 pub mod detector;
 pub mod error;
+mod illuminator;
 pub mod inference;
 pub mod preprocess;
 pub mod storage;
