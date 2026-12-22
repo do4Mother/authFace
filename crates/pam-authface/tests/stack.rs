@@ -11,11 +11,12 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const PAM_SUCCESS: c_int = 0;
@@ -213,11 +214,17 @@ fn write_script(path: &Path, body: &str) {
 /// script can fail with "text file busy".
 static SCRIPTS_AND_SPAWN: Mutex<()> = Mutex::new(());
 
-/// Makes `command` see `file` as /etc/shadow, in user and mount namespaces of
-/// its own. The real file is neither read nor changed, and the module under
-/// test needs no hook for it.
-fn replace_shadow(command: &mut Command, file: &Path) {
-    let file = CString::new(file.as_os_str().as_bytes()).unwrap();
+const SHADOW: &CStr = c"/etc/shadow";
+const SYSLOG: &CStr = c"/dev/log";
+
+/// Makes `command` see each file at the path paired with it, in user and mount
+/// namespaces of its own. The real files are neither read nor changed, and the
+/// module under test needs no hook for it.
+fn replace_files(command: &mut Command, files: &[(&Path, &'static CStr)]) {
+    let files: Vec<_> = files
+        .iter()
+        .map(|(file, target)| (CString::new(file.as_os_str().as_bytes()).unwrap(), *target))
+        .collect();
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let uid_map = format!("{uid} {uid} 1");
     let gid_map = format!("{gid} {gid} 1");
@@ -242,40 +249,36 @@ fn replace_shadow(command: &mut Command, file: &Path) {
             write_proc(c"/proc/self/setgroups", b"deny")?;
             write_proc(c"/proc/self/uid_map", uid_map.as_bytes())?;
             write_proc(c"/proc/self/gid_map", gid_map.as_bytes())?;
-            let mounted = libc::mount(
-                file.as_ptr(),
-                c"/etc/shadow".as_ptr(),
-                ptr::null(),
-                libc::MS_BIND,
-                ptr::null(),
-            );
-            if mounted != 0 {
-                return Err(io::Error::last_os_error());
+            for (file, target) in &files {
+                let mounted = libc::mount(
+                    file.as_ptr(),
+                    target.as_ptr(),
+                    ptr::null(),
+                    libc::MS_BIND,
+                    ptr::null(),
+                );
+                if mounted != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
 }
 
-/// Some systems forbid unprivileged user namespaces. The unit tests in
-/// decide.rs still cover the decision there.
-fn can_replace_shadow() -> bool {
-    static POSSIBLE: OnceLock<bool> = OnceLock::new();
-    *POSSIBLE.get_or_init(|| {
-        let dir = TempDir::new("namespace-probe");
-        let file = dir.0.join("shadow");
-        fs::write(&file, "").unwrap();
-        let mut command = Command::new("true");
-        replace_shadow(&mut command, &file);
-        let _guard = SCRIPTS_AND_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-        match command.status() {
-            Ok(status) => status.success(),
-            Err(error) => {
-                eprintln!("SKIPPED: cannot replace /etc/shadow in a namespace: {error}");
-                false
-            }
+/// Some systems forbid unprivileged user namespaces, or lack the target. The
+/// unit tests in decide.rs still cover the decision on /etc/shadow there.
+fn can_replace(target: &'static CStr) -> bool {
+    let mut command = Command::new("true");
+    replace_files(&mut command, &[(Path::new("/dev/null"), target)]);
+    let _guard = SCRIPTS_AND_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    match command.status() {
+        Ok(status) => status.success(),
+        Err(error) => {
+            eprintln!("SKIPPED: cannot replace {target:?} in a namespace: {error}");
+            false
         }
-    })
+    }
 }
 
 struct Case<'a> {
@@ -295,6 +298,8 @@ struct Case<'a> {
     /// Shell run by the fake systemd-creds, after it has written `decrypt-ran`
     /// and `decrypt-args`. Empty means that the program does not exist.
     decrypt: &'a str,
+    /// Collects what is sent to the system log, which then never sees it.
+    capture_syslog: bool,
 }
 
 struct Outcome {
@@ -303,6 +308,8 @@ struct Outcome {
     setcred: c_int,
     elapsed: Duration,
     sigchld_ignored: bool,
+    /// Empty unless `capture_syslog` was set.
+    syslog: String,
 }
 
 impl Outcome {
@@ -328,6 +335,7 @@ impl<'a> Case<'a> {
             shadow: None,
             stored: false,
             decrypt: "",
+            capture_syslog: false,
         }
     }
 
@@ -390,11 +398,22 @@ impl<'a> Case<'a> {
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
+        let shadow_file = dir.0.join("shadow");
+        let syslog_file = dir.0.join("syslog");
+        let mut replaced = Vec::new();
         if let Some(shadow) = self.shadow {
-            let file = dir.0.join("shadow");
             let user = account_name();
-            fs::write(&file, shadow.replace("USER", user.to_str().unwrap())).unwrap();
-            replace_shadow(&mut command, &file);
+            fs::write(&shadow_file, shadow.replace("USER", user.to_str().unwrap())).unwrap();
+            replaced.push((shadow_file.as_path(), SHADOW));
+        }
+        let syslog = self.capture_syslog.then(|| {
+            replaced.push((syslog_file.as_path(), SYSLOG));
+            let socket = UnixDatagram::bind(&syslog_file).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            socket
+        });
+        if !replaced.is_empty() {
+            replace_files(&mut command, &replaced);
         }
 
         let mut child = {
@@ -429,6 +448,16 @@ impl<'a> Case<'a> {
             fs::read_to_string(dir.0.join("log")).unwrap()
         );
 
+        // The host has exited, so all it sent is queued.
+        let mut messages = String::new();
+        if let Some(socket) = syslog {
+            let mut buffer = [0; 4096];
+            while let Ok(len) = socket.recv(&mut buffer) {
+                messages.push_str(&String::from_utf8_lossy(&buffer[..len]));
+                messages.push('\n');
+            }
+        }
+
         let result = fs::read_to_string(dir.0.join("result")).unwrap();
         let values: HashMap<&str, &str> =
             result.lines().filter_map(|l| l.split_once('=')).collect();
@@ -437,6 +466,7 @@ impl<'a> Case<'a> {
             setcred: values["setcred"].parse().unwrap(),
             elapsed: Duration::from_millis(values["elapsed_ms"].parse().unwrap()),
             sigchld_ignored: values["sigchld_ignored"].parse().unwrap(),
+            syslog: messages,
             dir,
         }
     }
@@ -492,7 +522,7 @@ fn setup_error_reaches_password_check() {
 
 #[test]
 fn no_verdict_is_rejected_when_the_account_has_a_password() {
-    if !can_replace_shadow() {
+    if !can_replace(SHADOW) {
         return;
     }
     for (name, helper, hash) in [
@@ -516,7 +546,7 @@ fn no_verdict_is_rejected_when_the_account_has_a_password() {
 
 #[test]
 fn no_verdict_reaches_password_check_when_no_password_is_known() {
-    if !can_replace_shadow() {
+    if !can_replace(SHADOW) {
         return;
     }
     for (name, shadow) in [
@@ -535,7 +565,7 @@ fn no_verdict_reaches_password_check_when_no_password_is_known() {
 
 #[test]
 fn known_password_does_not_affect_typed_password_or_match() {
-    if !can_replace_shadow() {
+    if !can_replace(SHADOW) {
         return;
     }
     let shadow = Some("USER:$y$fake:20000::::::\n");
@@ -724,6 +754,7 @@ fn failed_decryption_still_logs_in() {
         ("decrypt-fails", "exit 1"),
         ("decrypt-prints-and-fails", "printf s3cret; exit 1"),
         ("decrypt-prints-nothing", "exit 0"),
+        ("decrypt-prints-512", "printf %0512d 0"),
         ("decrypt-prints-513", "printf %0513d 0"),
         ("decrypt-prints-nul", "printf 'a\\000b'"),
         ("decrypt-missing", ""),
@@ -751,7 +782,8 @@ fn hanging_decryptor_is_killed() {
     .run();
     assert_eq!(out.auth, PAM_SUCCESS);
     assert_eq!(out.read("after-token"), "");
-    assert!(out.elapsed < Duration::from_secs(5), "{:?}", out.elapsed);
+    // The whole budget, reaping included. The decryptor itself gets 2.5 s of it.
+    assert!(out.elapsed < Duration::from_secs(3), "{:?}", out.elapsed);
     let decryptor = PathBuf::from("/proc").join(out.read("decrypt-pid").trim());
     assert!(
         !decryptor.exists(),
@@ -761,8 +793,35 @@ fn hanging_decryptor_is_killed() {
 
 #[test]
 fn stored_password_is_not_logged() {
-    let out = Case::stored("not-logged", "printf s3cret").run();
-    // Otherwise there was nothing to leak.
-    assert_eq!(out.read("after-token"), "s3cret");
-    assert!(!out.read("log").contains("s3cret"));
+    if !can_replace(SYSLOG) {
+        return;
+    }
+    let user = account_name().into_string().unwrap();
+    let handed_over = Case {
+        capture_syslog: true,
+        ..Case::stored("not-logged", "printf s3cret")
+    }
+    .run();
+    // Otherwise there was nothing to leak, or no log to see it in.
+    assert_eq!(handed_over.read("after-token"), "s3cret");
+    let expected = format!("face match for user {user}");
+    assert!(
+        handed_over.syslog.contains(&expected),
+        "{}",
+        handed_over.syslog
+    );
+
+    let failed = Case {
+        capture_syslog: true,
+        ..Case::stored("failure-not-logged", "printf s3cret; exit 1")
+    }
+    .run();
+    let expected =
+        format!("stored password for user {user} not used: the decryptor exited with an error");
+    assert!(failed.syslog.contains(&expected), "{}", failed.syslog);
+
+    for out in [handed_over, failed] {
+        assert!(!out.syslog.contains("s3cret"), "{}", out.syslog);
+        assert!(!out.read("log").contains("s3cret"));
+    }
 }

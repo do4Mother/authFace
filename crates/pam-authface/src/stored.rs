@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// The TPM normally answers within a second.
-const TIMEOUT: Duration = Duration::from_secs(3);
+// Together the 3 seconds that a stored password may delay a login. The TPM
+// normally answers within one.
+const TIMEOUT: Duration = Duration::from_millis(2500);
+const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// `Ok(None)` if nothing is stored. The error is a reason to log.
 pub fn password(opts: &Options, user: &str) -> Result<Option<Secret>, &'static str> {
@@ -26,9 +28,7 @@ pub fn password(opts: &Options, user: &str) -> Result<Option<Secret>, &'static s
         .arg(format!("--name=authface-{user}"))
         .arg(path)
         .arg("-");
-    helper::capture(&mut command, TIMEOUT)
-        .map(Some)
-        .ok_or("decrypting it failed, timed out or gave no valid password")
+    helper::capture(&mut command, TIMEOUT, REAP_TIMEOUT).map(Some)
 }
 
 /// `None` for names that would lead out of the account's own directory.

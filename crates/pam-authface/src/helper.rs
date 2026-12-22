@@ -12,10 +12,16 @@ use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// How long to wait for a killed helper to disappear. A process stuck in a
+/// How long to wait for a killed face-auth to disappear. A process stuck in a
 /// camera driver ignores even SIGKILL, and the password check must not wait
 /// for it.
 const REAP_TIMEOUT: Duration = Duration::from_secs(1);
+
+// Why `capture` returned nothing.
+const NOT_RUN: &str = "the decryptor could not be run";
+const TIMED_OUT: &str = "the decryptor timed out";
+const EXITED_WITH_ERROR: &str = "the decryptor exited with an error";
+const UNUSABLE_OUTPUT: &str = "the decryptor's output cannot be used as a password";
 
 /// libpam accepts passwords of up to 511 bytes and a terminator.
 const SECRET_SIZE: usize = 512;
@@ -62,67 +68,83 @@ pub fn run(opts: &Options, user: &str, rhost: Option<&str>) -> HelperResult {
         Err(_) => HelperResult::Failed,
     };
 
-    kill_and_reap(&mut child);
+    kill_and_reap(&mut child, REAP_TIMEOUT);
     result
 }
 
 /// What `command` prints, if it exits 0 within `timeout` and that is usable as
-/// a password: 1 to 511 bytes without NUL.
-pub fn capture(command: &mut Command, timeout: Duration) -> Option<Secret> {
+/// a password: 1 to 511 bytes without NUL. Otherwise a reason to log, which
+/// never quotes the output. If `command` has to be killed, that takes up to
+/// `reap_timeout` more.
+pub fn capture(
+    command: &mut Command,
+    timeout: Duration,
+    reap_timeout: Duration,
+) -> Result<Secret, &'static str> {
     isolate(command);
     command.stdout(Stdio::piped());
 
-    let _sigchld = DefaultSigchld::set().ok()?;
-    let mut child = command.spawn().ok()?;
     let deadline = Instant::now() + timeout;
-    if let Some(secret) = read_secret(&mut child, deadline) {
-        if let Ok(Some(status)) = wait_until(&mut child, deadline) {
-            return status.success().then_some(secret);
-        }
-    }
-    kill_and_reap(&mut child);
-    None
+    let _sigchld = DefaultSigchld::set().map_err(|_| NOT_RUN)?;
+    let mut child = command.spawn().map_err(|_| NOT_RUN)?;
+    let reason = match read_secret(&mut child, deadline) {
+        Ok(secret) => match wait_until(&mut child, deadline) {
+            Ok(Some(status)) if status.success() => return secret.ok_or(UNUSABLE_OUTPUT),
+            Ok(Some(_)) => return Err(EXITED_WITH_ERROR),
+            Ok(None) => TIMED_OUT,
+            Err(_) => NOT_RUN,
+        },
+        Err(reason) => reason,
+    };
+    kill_and_reap(&mut child, reap_timeout);
+    Err(reason)
 }
 
-/// Reads until end of file, straight into the buffer that is wiped.
-fn read_secret(child: &mut Child, deadline: Instant) -> Option<Secret> {
-    let mut stdout = child.stdout.take()?;
+/// Reads until end of file, straight into the buffer that is wiped. `Ok(None)`
+/// if that is no password: the exit status may tell why.
+fn read_secret(child: &mut Child, deadline: Instant) -> Result<Option<Secret>, &'static str> {
+    let mut stdout = child.stdout.take().ok_or(NOT_RUN)?;
     let mut secret = Secret(Box::new([0; SECRET_SIZE]));
     let mut len = 0;
     // A full buffer has no room for the terminator, so it is too long.
     while len < SECRET_SIZE {
-        wait_readable(&stdout, deadline)?;
+        if !wait_readable(&stdout, deadline) {
+            return Err(TIMED_OUT);
+        }
         match stdout.read(&mut secret.0[len..]) {
             Ok(0) => {
                 let usable = len > 0 && !secret.0[..len].contains(&0);
-                return usable.then_some(secret);
+                return Ok(usable.then_some(secret));
             }
             Ok(count) => len += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => return Err(UNUSABLE_OUTPUT),
         }
     }
-    None
+    Err(UNUSABLE_OUTPUT)
 }
 
-/// Returns once a read cannot block, or `None` at `deadline`. A plain read could
-/// wait forever, because a grandchild can hold the pipe open.
-fn wait_readable(stdout: &ChildStdout, deadline: Instant) -> Option<()> {
+/// True once a read cannot block, false at `deadline` or if poll fails. A plain
+/// read could wait forever, because a grandchild can hold the pipe open.
+fn wait_readable(stdout: &ChildStdout, deadline: Instant) -> bool {
     let mut poll = libc::pollfd {
         fd: stdout.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     loop {
-        let left = deadline.checked_duration_since(Instant::now())?;
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
         // Rounded up, so that the last millisecond is not a busy loop.
         let millis = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
         // SAFETY: `poll` is one valid pollfd.
         match unsafe { libc::poll(&mut poll, 1, millis) } {
             0 => {}
             -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-            -1 => return None,
-            _ => return Some(()),
+            // Not worth a read that might block.
+            -1 => return false,
+            _ => return true,
         }
     }
 }
@@ -139,10 +161,10 @@ fn isolate(command: &mut Command) {
     unsafe { command.pre_exec(close_inherited_on_exec) };
 }
 
-fn kill_and_reap(child: &mut Child) {
+fn kill_and_reap(child: &mut Child, timeout: Duration) {
     // SAFETY: kill takes no pointers. The child leads a group with its own pid.
     unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-    let _ = wait_until(child, Instant::now() + REAP_TIMEOUT);
+    let _ = wait_until(child, Instant::now() + timeout);
 }
 
 /// The exit status, or `None` if the child is still running at `deadline`.
@@ -151,10 +173,11 @@ fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitSta
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Ok(None);
         }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(POLL_INTERVAL.min(left));
     }
 }
 
@@ -237,13 +260,53 @@ mod tests {
         }
     }
 
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn capture_says_what_went_wrong() {
+        let run = |mut command: Command| {
+            capture(&mut command, Duration::from_secs(5), Duration::from_secs(1)).err()
+        };
+        assert_eq!(run(sh("printf s3cret")), None);
+        assert_eq!(run(Command::new("/nonexistent/decrypt")), Some(NOT_RUN));
+        for script in ["exit 1", "printf s3cret; exit 1", "kill -9 $$"] {
+            assert_eq!(run(sh(script)), Some(EXITED_WITH_ERROR), "{script}");
+        }
+        for script in ["exit 0", "printf 'a\\000b'", "printf %0512d 0"] {
+            assert_eq!(run(sh(script)), Some(UNUSABLE_OUTPUT), "{script}");
+        }
+    }
+
     #[test]
     fn capture_does_not_wait_for_a_grandchild() {
         // The shell exits 0 at once, but its child keeps the pipe open.
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "printf s3cret; sleep 10 &"]);
+        let mut command = sh("printf s3cret; sleep 10 &");
         let started = Instant::now();
-        assert!(capture(&mut command, Duration::from_millis(200)).is_none());
+        let result = capture(
+            &mut command,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
+        assert_eq!(result.err(), Some(TIMED_OUT));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reaping_gives_up_in_time() {
+        // Not the leader of a group, so the kill misses it, as if it were stuck
+        // in a driver.
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        let started = Instant::now();
+        kill_and_reap(&mut child, Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
     }
 }
