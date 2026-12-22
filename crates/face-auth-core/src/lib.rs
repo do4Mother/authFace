@@ -144,14 +144,15 @@ impl FaceAuth {
             }
 
             frame_num += 1;
-            let frame = match cam.capture_illuminated_frame(self.config.capture_timeout_ms()) {
+            let timeout = self.config.capture_timeout_ms();
+            let frame = match cam.capture_illuminated_frame_until(timeout, stop) {
                 Ok(f) => {
                     consecutive_errors = 0;
                     frames_captured += 1;
                     f
                 }
                 Err(e) => {
-                    // The signal behind `stop` also interrupts the camera wait.
+                    // Not a camera error: `stop` ends the wait for a frame.
                     if stop() {
                         return Ok(None);
                     }

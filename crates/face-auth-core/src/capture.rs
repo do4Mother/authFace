@@ -1,9 +1,10 @@
 use nix::fcntl::{open, OFlag};
 use nix::sys::stat::Mode;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use libc::{c_void, mmap, munmap, pollfd, PROT_READ, MAP_SHARED, MAP_FAILED, POLLIN};
 use anyhow::Result;
 use crate::illuminator::Illuminator;
+use std::time::{Duration, Instant};
 
 // Correct ioctl numbers from kernel headers (x86_64)
 // NOTE: This module is x86_64-only. ioctl numbers and struct layouts are ABI-dependent.
@@ -36,6 +37,9 @@ const MAX_DIMENSION: u32 = 8192;
 /// you get unpredictable, and "take the brighter of two" can hand back two
 /// unlit frames in a row. A small ring keeps a buffer queued at all times.
 const BUFFER_COUNT: u32 = 4;
+
+/// How long a wait for a frame can go without checking whether to stop.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 // Kernel struct v4l2_format: type(4) + padding(4) + union raw_data[200] = 208 bytes
 #[repr(C)]
@@ -226,6 +230,10 @@ impl Camera {
     }
 
     pub fn capture_frame(&mut self, timeout_ms: i32) -> Result<IrFrame> {
+        self.capture_frame_until(timeout_ms, &|| false)
+    }
+
+    fn capture_frame_until(&mut self, timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<IrFrame> {
         if !self.stream_on {
             if self.illuminator.is_none() {
                 self.illuminator = Illuminator::enable(self.fd.as_raw_fd());
@@ -246,19 +254,7 @@ impl Camera {
             self.stream_on = true;
         }
 
-        // Use poll() to wait for data with the configured timeout
-        let mut pfd = pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        let poll_ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if poll_ret < 0 {
-            return Err(anyhow::anyhow!("poll failed: {}", std::io::Error::last_os_error()));
-        }
-        if poll_ret == 0 {
-            return Err(anyhow::anyhow!("Capture timed out after {}ms", timeout_ms));
-        }
+        wait_for_frame(self.fd.as_raw_fd(), timeout_ms, stop)?;
 
         let mut buf = v4l2_buffer {
             type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -326,20 +322,17 @@ impl Camera {
     /// without assuming the strobe exists: on a camera that does not strobe the
     /// two frames are alike and either will do.
     pub fn capture_illuminated_frame(&mut self, timeout_ms: i32) -> Result<IrFrame> {
-        let first = self.capture_frame(timeout_ms)?;
+        self.capture_illuminated_frame_until(timeout_ms, &|| false)
+    }
 
-        // If the second capture fails, the first is still a usable answer.
-        let second = match self.capture_frame(timeout_ms) {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::debug!("second frame of pair failed, using the first: {e}");
-                return Ok(first);
-            }
-        };
-
-        let (a, b) = (first.mean_intensity(), second.mean_intensity());
-        tracing::trace!(first_mean = a, second_mean = b, "illumination pair");
-        Ok(if b > a { second } else { first })
+    /// Like [`Camera::capture_illuminated_frame`], but fails soon after `stop`
+    /// returns true.
+    pub fn capture_illuminated_frame_until(
+        &mut self,
+        timeout_ms: i32,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<IrFrame> {
+        brighter_of_two(|| self.capture_frame_until(timeout_ms, stop), stop)
     }
 
     fn stop_stream(&mut self) {
@@ -351,6 +344,55 @@ impl Camera {
         // Also when streaming never started. The descriptor is still open here.
         self.illuminator = None;
     }
+}
+
+/// Waits until `fd` has data. Fails after `timeout_ms`, or soon after `stop`
+/// returns true.
+///
+/// A signal alone cannot be relied on to end the wait: one that arrives just
+/// before `poll` does not interrupt it.
+fn wait_for_frame(fd: RawFd, timeout_ms: i32, stop: &dyn Fn() -> bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+    loop {
+        if stop() {
+            return Err(anyhow::anyhow!("Capture stopped"));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Rounded up, so that the last step does not end before the deadline.
+        let step = left.min(STOP_CHECK_INTERVAL).as_micros().div_ceil(1000) as i32;
+        let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
+        let poll_ret = unsafe { libc::poll(&mut pfd, 1, step) };
+        if poll_ret < 0 {
+            return Err(anyhow::anyhow!("poll failed: {}", std::io::Error::last_os_error()));
+        }
+        if poll_ret > 0 {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow::anyhow!("Capture timed out after {}ms", timeout_ms));
+        }
+    }
+}
+
+/// The brighter of two frames from `capture`. If the second one fails, the
+/// first is still a usable answer, unless the failure is due to `stop`.
+fn brighter_of_two(
+    mut capture: impl FnMut() -> Result<IrFrame>,
+    stop: &dyn Fn() -> bool,
+) -> Result<IrFrame> {
+    let first = capture()?;
+    let second = match capture() {
+        Ok(f) => f,
+        Err(e) if stop() => return Err(e),
+        Err(e) => {
+            tracing::debug!("second frame of pair failed, using the first: {e}");
+            return Ok(first);
+        }
+    };
+
+    let (a, b) = (first.mean_intensity(), second.mean_intensity());
+    tracing::trace!(first_mean = a, second_mean = b, "illumination pair");
+    Ok(if b > a { second } else { first })
 }
 
 impl Drop for Camera {
@@ -486,6 +528,8 @@ pub fn is_ir_capture_device(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn recognises_ir_camera_names() {
@@ -512,5 +556,77 @@ mod tests {
         assert!(name_suggests_ir("Some Vendor Camera Model: Infra")); // 31 bytes
         assert!(!name_suggests_ir("Camera I"));                        // not truncated
         assert!(!name_suggests_ir("Integrated Camera: Integrated: ")); // empty last word
+    }
+
+    fn frame(level: u16) -> IrFrame {
+        IrFrame { data: vec![level; 4], width: 2, height: 2 }
+    }
+
+    /// The error of a wait on a socket that never has data, and how long it took.
+    fn wait_in_vain(timeout_ms: i32, stop: &dyn Fn() -> bool) -> (String, Duration) {
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let error = wait_for_frame(reader.as_raw_fd(), timeout_ms, stop).unwrap_err();
+        (error.to_string(), started.elapsed())
+    }
+
+    #[test]
+    fn wait_ends_when_data_is_ready() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        // Later than one step, so that waiting on is covered too.
+        let writing = std::thread::spawn(move || {
+            std::thread::sleep(STOP_CHECK_INTERVAL * 3 / 2);
+            writer.write_all(b"x").unwrap();
+            writer
+        });
+        let started = Instant::now();
+        wait_for_frame(reader.as_raw_fd(), 5000, &|| false).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(writing.join().unwrap());
+    }
+
+    #[test]
+    fn wait_times_out_after_the_whole_timeout() {
+        for timeout_ms in [20, 250] {
+            let (error, elapsed) = wait_in_vain(timeout_ms, &|| false);
+            assert_eq!(error, format!("Capture timed out after {timeout_ms}ms"));
+            let timeout = Duration::from_millis(timeout_ms as u64);
+            assert!(elapsed >= timeout, "{elapsed:?}");
+            assert!(elapsed < timeout + Duration::from_millis(80), "{elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn wait_notices_a_stop() {
+        let started = Instant::now();
+        let stop = || started.elapsed() >= Duration::from_millis(50);
+        let (error, elapsed) = wait_in_vain(5000, &stop);
+        assert_eq!(error, "Capture stopped");
+        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+    }
+
+    #[test]
+    fn wait_does_not_start_when_already_stopped() {
+        let (error, elapsed) = wait_in_vain(5000, &|| true);
+        assert_eq!(error, "Capture stopped");
+        assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    }
+
+    #[test]
+    fn pair_gives_the_brighter_frame() {
+        for levels in [[10, 200], [200, 10]] {
+            let mut frames = levels.into_iter();
+            let best = brighter_of_two(|| Ok(frame(frames.next().unwrap())), &|| false).unwrap();
+            assert_eq!(best.data[0], 200);
+        }
+    }
+
+    #[test]
+    fn pair_survives_a_failed_second_frame_unless_stopped() {
+        for stopped in [false, true] {
+            let mut frames = [Ok(frame(10)), Err(anyhow::anyhow!("no frame"))].into_iter();
+            let result = brighter_of_two(|| frames.next().unwrap(), &|| stopped);
+            assert_eq!(result.is_err(), stopped);
+        }
     }
 }
