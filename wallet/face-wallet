@@ -1,0 +1,161 @@
+#!/bin/bash
+# Stores the login password, encrypted with the TPM, so that KWallet can open
+# after a face login.
+#
+#   face-wallet store|remove|status [--user NAME]
+#
+# NAME defaults to the account that called sudo. Exit codes:
+#   0  done, or the stored password is usable
+#   1  failed, an earlier stored password is as it was
+#   3  nothing is stored
+#   4  a password is stored but cannot be opened
+#
+# The password may only travel through builtins and pipes. Here-strings can
+# reach the disk, and other processes can see arguments and the environment.
+# Hence also the next three lines: no tracing, no export, no core dumps.
+set +axv
+unset PASSWORD
+ulimit -c 0
+set -euo pipefail
+umask 077
+export LC_ALL=C
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+STORE=/var/lib/face-auth
+# What the login module and PAM accept.
+MAX_BYTES=511
+
+NEW_FILE=""
+TERMINAL=""
+WANTED_STATUS=0
+
+# As in login-manager.sh, only a deliberate die() may exit with 3 or 4.
+cleanup() {
+    local status=$?
+    trap '' HUP INT QUIT TERM
+    [ -z "$NEW_FILE" ] || rm -f "$NEW_FILE"
+    [ -z "$TERMINAL" ] || stty "$TERMINAL" || true
+    if [ "$status" -ne 0 ] && [ "$status" -ne "$WANTED_STATUS" ]; then
+        status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT QUIT TERM
+
+die() {
+    WANTED_STATUS="$1"
+    echo "$2" >&2
+    exit "$1"
+}
+
+usage() {
+    die 1 "Usage: sudo face-wallet store|remove|status [--user NAME]"
+}
+
+decrypt() {
+    systemd-creds decrypt --name="authface-$ACCOUNT" "$1" -
+}
+
+read_password() {
+    # bash 5.3 restores the echo itself when read -s is interrupted, but that
+    # is not documented, so cleanup does it too.
+    if [ -t 0 ]; then
+        TERMINAL="$(stty -g)"
+    fi
+    # Without a final newline read fails, but still sets PASSWORD.
+    IFS= read -rsp "Login password for $ACCOUNT: " PASSWORD || true
+    [ -z "$TERMINAL" ] || echo >&2
+}
+
+check_password() {
+    local status=0
+    [ "${#PASSWORD}" -le "$MAX_BYTES" ] \
+        || die 1 "Passwords longer than $MAX_BYTES bytes cannot be used here. Nothing was changed."
+    if [ -n "$PASSWORD" ]; then
+        printf '%s\0' "$PASSWORD" | unix_chkpwd "$ACCOUNT" nonull || status=$?
+    else
+        status=7 # PAM_AUTH_ERR
+    fi
+    case "$status" in
+        0) ;;
+        7) die 1 "That is not the current password of $ACCOUNT. Nothing was changed." ;;
+        *) die 1 "The password of $ACCOUNT could not be checked (unix_chkpwd: $status). Nothing was changed." ;;
+    esac
+}
+
+store() {
+    [ -e "$USER_DIR/embeddings.bin" ] \
+        || die 1 "No face is enrolled for $ACCOUNT. Run this first: sudo face-enroll --user $ACCOUNT"
+
+    cat <<'NOTICE'
+This stores your login password, encrypted with this computer's TPM, so that
+KWallet can open after a face login.
+
+  - Anyone with root access on this computer can recover it.
+  - Without disk encryption, someone who steals the whole computer probably can too.
+  - After you change your password, run this command again.
+
+To undo: sudo face-wallet remove
+
+NOTICE
+    read_password
+    check_password
+
+    chmod 0700 "$USER_DIR"
+    # Named before it exists, so that cleanup always knows about it.
+    NEW_FILE="$USER_DIR/.password.cred.$$"
+    printf '%s' "$PASSWORD" \
+        | systemd-creds encrypt --with-key=host+tpm2 --tpm2-pcrs=7 \
+            --name="authface-$ACCOUNT" - - >"$NEW_FILE" \
+        || die 1 "The password could not be encrypted. Nothing was changed. Check that this computer has a TPM 2 and that it is turned on."
+    decrypt "$NEW_FILE" | cmp -s - <(printf '%s' "$PASSWORD") \
+        || die 1 "The encrypted password could not be read back. Nothing was changed."
+
+    # On disk before the rename, or a power loss could leave an empty file.
+    sync "$NEW_FILE"
+    mv -fT "$NEW_FILE" "$CRED_FILE"
+    NEW_FILE=""
+    echo "Stored. KWallet can open after the next face login of $ACCOUNT."
+}
+
+remove() {
+    # Also what a power loss during `store` left behind.
+    rm -f "$USER_DIR"/.password.cred.*
+    [ -e "$CRED_FILE" ] || die 3 "No password is stored for $ACCOUNT."
+    rm "$CRED_FILE"
+    echo "Removed the stored password of $ACCOUNT."
+}
+
+status() {
+    [ -e "$CRED_FILE" ] || die 3 "No password is stored for $ACCOUNT."
+    decrypt "$CRED_FILE" >/dev/null \
+        || die 4 "A password is stored for $ACCOUNT, but it cannot be opened. To store it again: sudo face-wallet store --user $ACCOUNT"
+    echo "A password is stored for $ACCOUNT and can be opened."
+}
+
+[ "$#" -eq 1 ] || [ "$#" -eq 3 ] || usage
+ACTION="$1"
+case "$ACTION" in
+    store | remove | status) ;;
+    *) usage ;;
+esac
+ACCOUNT="${SUDO_USER:-}"
+if [ "$#" -eq 3 ]; then
+    [ "$2" = --user ] || usage
+    ACCOUNT="$3"
+fi
+
+[ "$EUID" -eq 0 ] || die 1 "This needs root. Run: sudo face-wallet $ACTION"
+[ -n "$ACCOUNT" ] || die 1 "Say whose password it is: face-wallet $ACTION --user NAME"
+case "$ACCOUNT" in
+    .* | -* | */*) die 1 "$ACCOUNT is not a valid user name." ;;
+esac
+# getent also accepts a user ID, so compare the name it found.
+FOUND="$(getent passwd "$ACCOUNT" || true)"
+[ "${FOUND%%:*}" = "$ACCOUNT" ] || die 1 "There is no user named $ACCOUNT."
+
+USER_DIR="$STORE/$ACCOUNT"
+CRED_FILE="$USER_DIR/password.cred"
+
+"$ACTION"
