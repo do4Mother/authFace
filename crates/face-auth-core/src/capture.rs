@@ -370,16 +370,34 @@ fn ioctl(fd: i32, request: u64, arg: *mut c_void) -> Result<i32> {
     }
 }
 
+/// V4L2 card names are stored in a 32-byte field: at most 31 bytes plus a NUL.
+const V4L2_CARD_NAME_MAX: usize = 31;
+
 /// Does this V4L2 device name look like an IR sensor?
 ///
 /// Matched on word boundaries rather than as a substring: plain `contains("ir")`
 /// also fires on "Virtual Camera" (v4l2loopback) and "BRIO", either of which
 /// would be picked as the authentication camera ahead of the real IR sensor.
+///
+/// V4L2 truncates the card name to 31 bytes, so "Integrated IR" can arrive as
+/// "Integrated I". A name of exactly 31 bytes may therefore end mid-word: its
+/// last word also counts when it is a non-empty prefix of `ir` or `infrared`.
+/// Names shorter than 31 bytes were not truncated and get no such allowance.
+/// Callers pass the name trimmed of sysfs's trailing newline.
 pub fn name_suggests_ir(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word == "ir" || word == "infrared")
+    let mut words = lower.split(|c: char| !c.is_ascii_alphanumeric());
+    if words.clone().any(|word| word == "ir" || word == "infrared") {
+        return true;
+    }
+    if name.len() != V4L2_CARD_NAME_MAX {
+        return false;
+    }
+    words
+        .next_back()
+        .is_some_and(|last| {
+            !last.is_empty() && ("ir".starts_with(last) || "infrared".starts_with(last))
+        })
 }
 
 /// Enumerate IR capture devices, best candidate first.
@@ -476,5 +494,15 @@ mod tests {
         assert!(!name_suggests_ir("Logitech BRIO"));
         assert!(!name_suggests_ir("Integrated Webcam"));
         assert!(!name_suggests_ir("Mirror Cam"));
+    }
+
+    #[test]
+    fn recognises_ir_names_cut_off_by_v4l2() {
+        // V4L2 card names hold 31 bytes plus a NUL.
+        assert!(name_suggests_ir("Integrated Camera: Integrated I"));
+        assert!(!name_suggests_ir("Integrated Camera: Integrated C"));
+        assert!(name_suggests_ir("Some Vendor Camera Model: Infra")); // 31 bytes
+        assert!(!name_suggests_ir("Camera I"));                        // not truncated
+        assert!(!name_suggests_ir("Integrated Camera: Integrated: ")); // empty last word
     }
 }
