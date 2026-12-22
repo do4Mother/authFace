@@ -1,15 +1,15 @@
 #!/bin/bash
 # Tests for deploy.sh and uninstall.sh. Both scripts use fixed paths and need
 # root, so every case runs in its own unprivileged user and mount namespace,
-# with scratch directories mounted over /etc, /run, /usr/local, /usr/share,
-# /usr/lib and /var/lib. systemctl is a stub, also at its real path. Nothing
+# with scratch directories mounted over /etc, /run, /sys/fs, /usr/local, /usr/share,
+# /usr/lib, /usr/libexec and /var/lib. systemctl is a stub, also at its real path. Nothing
 # reaches the real system, and no root is needed.
 set -euo pipefail
 
 MODULE=/usr/local/lib/security/pam_authface.so
 MUSL_DIR=target/x86_64-unknown-linux-musl/release
 HOST_SO=target/release/libpam_authface.so
-COVERED="/etc /etc/pam.d /etc/systemd/system /run /usr/local /usr/share /var/lib /usr/lib /usr/lib/pam.d"
+COVERED="/etc /etc/pam.d /etc/systemd/system /run /sys/fs /usr/local /usr/share /var/lib /usr/lib /usr/libexec /usr/lib/pam.d"
 
 # Sources are dated 1 January, so an artifact from the 2nd is current and a
 # source from the 3rd makes it stale.
@@ -47,7 +47,7 @@ gdm_fixture() {
 # ---- Inside the namespace ----
 
 cover() {
-    mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,run,units,pam.d,local/bin,local/lib,varlib,vendor,home}
+    mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,libexec,run,sysfs,units,pam.d,local/bin,local/lib,varlib,vendor,home}
     mkdir -p "$BOX/local/share/face-auth"
     # Models already in place, so nothing is downloaded.
     echo stub >"$BOX/local/share/face-auth/w600k_mbf.onnx"
@@ -64,6 +64,8 @@ cover() {
     mount --bind "$BOX/varlib" /var/lib
     mount --bind "$BOX/vendor" /usr/lib/pam.d
     mount --bind "$BOX/run" /run
+    mount --bind "$BOX/sysfs" /sys/fs
+    [ ! -d /usr/libexec ] || mount --bind "$BOX/libexec" /usr/libexec
     if [ -e /usr/bin/systemctl ]; then
         mount --bind "$TOP/tools/systemctl" "$(readlink -f /usr/bin/systemctl)"
     fi
@@ -72,9 +74,11 @@ cover() {
 # The scripts under test must never see a real system directory. Each path has
 # to be a mount point, and a write to it has to land in the scratch directory.
 assert_covered() {
-    local pair dir backing
+    local pair dir backing libexec=()
+    [ ! -d /usr/libexec ] || libexec=(/usr/libexec:libexec)
     for pair in /etc:etc /etc/pam.d:pam.d /etc/systemd/system:units /usr/local:local /usr/share:share \
-                /var/lib:varlib /usr/lib:lib /usr/lib/pam.d:vendor /run:run; do
+                /var/lib:varlib /usr/lib:lib /usr/lib/pam.d:vendor /run:run /sys/fs:sysfs \
+                "${libexec[@]}"; do
         dir="${pair%%:*}" backing="$BOX/${pair#*:}"
         mountpoint -q "$dir" || { echo "ABORT: $dir is not covered"; exit 99; }
         touch "$dir/.authface-test"
@@ -643,6 +647,16 @@ case_no_kde_lock_screen() {
     not_said "KDE lock screen"
 }
 
+case_lock_screen_skip_reason() {
+    with_kde_lock_screen
+    mkdir /sys/fs/selinux
+    echo 1 >/sys/fs/selinux/enforce
+    installed
+    absent "$KDE_FACE"
+    said "SELinux is on.*KDE lock screen"
+    not_said "face unlock is set up"
+}
+
 case_lock_screen_foreign_file() {
     with_kde_lock_screen
     echo "auth required pam_howdy.so" | tee "$KDE_FACE" >"$BOX/before"
@@ -717,6 +731,16 @@ case_uninstall_lock_screen_helper_missing() {
     uninstall
     expect_failure
     said "uninstall is not finished"
+    said "lock-screen.sh is missing"
+}
+
+# What an interrupted removal can leave.
+case_uninstall_helper_missing_with_only_the_service_left() {
+    with_kde_lock_screen
+    installed
+    rm "${REPO:?}/pam/lock-screen.sh" "$KDE_FACE" "$UNITS/face-auth.socket"
+    uninstall
+    expect_failure
     said "lock-screen.sh is missing"
 }
 
@@ -1011,8 +1035,10 @@ if [ "${1:-}" = --inside ]; then
     cover
     assert_covered
     # Whether there is a KDE lock screen is up to each case, not to this computer.
-    find /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
-        /usr/lib/*/libexec/kscreenlocker_greet -delete 2>/dev/null || true
+    for file in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
+                /usr/lib/*/libexec/kscreenlocker_greet; do
+        [ ! -e "$file" ] || rm "$file"
+    done
     [ "$3" != probe ] || exit 0
     mkdir -p "$BOX/bin"
     cp -a "$TOP/repo" "$REPO"
@@ -1063,6 +1089,11 @@ here() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
 [ "$1" = show ] || echo "$* pam=$(here /etc/pam.d/kde-face) binary=$(here /usr/local/bin/face-auth)" \
     >>"$BOX/systemctl.log"
 [ ! -e "$BOX/fail.$1" ] || { echo "systemctl $1 broke" >&2; exit 4; }
+case "$1" in
+    enable|disable|restart)
+        [ -e /etc/systemd/system/face-auth.socket ] \
+            || { echo "Failed to $1 unit: Unit face-auth.socket does not exist" >&2; exit 1; } ;;
+esac
 STUB
 chmod +x "$TOP/tools/curl" "$TOP/tools/systemd-analyze" "$TOP/tools/systemctl"
 
@@ -1073,6 +1104,7 @@ inside probe >"$TOP/probe.log" 2>&1 \
 real_system() {
     local path
     for path in /etc/pam.d /etc/systemd/system /etc/face-auth.toml /usr/local /var/lib/face-auth \
+                /usr/libexec /usr/lib/kscreenlocker_greet /usr/lib/*/libexec \
                 "$SOURCE/$HOST_SO" "$SOURCE/$MUSL_DIR"; do
         if [ -e "$path" ]; then
             find "$path" -printf '%p %y %m %u:%g %s %T@ %l\n' 2>/dev/null || true

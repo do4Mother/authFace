@@ -422,15 +422,14 @@ fi
 LOCK_SCREEN_CONFIGURED=false
 status=0
 output="$(bash pam/lock-screen.sh install 2>&1)" || status=$?
-# 3: there is no KDE lock screen here that can use it.
-if [ "$status" -ne 3 ]; then
-    [ -z "$output" ] || echo "$output"
-    case "$status" in
-        0) LOCK_SCREEN_CONFIGURED=true ;;
-        4) warn "the KDE lock screen was not configured for face unlock: another program's kde-face PAM file is in place. Its password unlock is unchanged." ;;
-        *) warn "the KDE lock screen was not configured for face unlock: the error is shown above. Its password unlock is unchanged." ;;
-    esac
-fi
+[ -z "$output" ] || echo "$output"
+case "$status" in
+    0) LOCK_SCREEN_CONFIGURED=true ;;
+    # Not supported here. The script says why if there is a KDE lock screen.
+    3) ;;
+    4) warn "the KDE lock screen was not configured for face unlock: another program's kde-face PAM file is in place. Its password unlock is unchanged." ;;
+    *) warn "the KDE lock screen was not configured for face unlock: the error is shown above. Its password unlock is unchanged." ;;
+esac
 
 # Can a configured login manager open KWallet with a stored password?
 kwallet_possible() {

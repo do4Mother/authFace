@@ -609,6 +609,8 @@ session at this computer, such as someone connected over SSH.
   authFace did not create it, `deploy.sh` leaves it alone and prints a warning.
 - Do not edit `/etc/pam.d/kde-face`: `deploy.sh` replaces it. If you want your own
   version, delete the `# authface-created` line, and authFace leaves the file alone.
+  The uninstaller leaves it too, although it still calls the deleted `face-auth`:
+  delete the file yourself after uninstalling.
 
 ## Lock Screen Scan Indicator (GNOME Shell extension)
 

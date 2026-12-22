@@ -4,6 +4,7 @@ Description=Face scans for the KDE lock screen
 [Socket]
 ListenStream=/run/face-auth.sock
 SocketMode=0666
+RemoveOnStop=yes
 Accept=yes
 MaxConnections=8
 MaxConnectionsPerSource=2

@@ -1,8 +1,9 @@
 #!/bin/bash
 # Tests for pam/lock-screen.sh. It uses fixed paths and needs root, so every
 # case runs in its own unprivileged user and mount namespace, with scratch
-# directories mounted over /etc, /run, /usr/lib and /usr/libexec. systemctl is a
-# stub, also at its real path, and without /run the real systemd is out of reach.
+# directories mounted over /etc, /run, /sys/fs, /usr/lib and /usr/libexec.
+# systemctl is a stub, also at its real path, and without /run the real systemd is
+# out of reach.
 set -euo pipefail
 
 UNITS=/etc/systemd/system
@@ -15,7 +16,7 @@ GREETER=/usr/lib/kscreenlocker_greet
 # ---- Inside the namespace ----
 
 cover() {
-    mkdir -p "$BOX"/{etc,etc.work,lib,lib.work,pam.d,units,vendor,libexec,run,bin}
+    mkdir -p "$BOX"/{etc,etc.work,lib,lib.work,pam.d,units,vendor,libexec,run,sysfs,bin}
     mount -t overlay overlay -o "userxattr,lowerdir=/etc,upperdir=$BOX/etc,workdir=$BOX/etc.work" /etc
     mount -t overlay overlay -o "userxattr,lowerdir=/usr/lib,upperdir=$BOX/lib,workdir=$BOX/lib.work" /usr/lib
     mkdir -p "$UNITS" /usr/lib/pam.d
@@ -24,6 +25,8 @@ cover() {
     mount --bind "$BOX/vendor" /usr/lib/pam.d
     [ ! -d /usr/libexec ] || mount --bind "$BOX/libexec" /usr/libexec
     mount --bind "$BOX/run" /run
+    # Whether SELinux is on is up to each case, not to this computer.
+    mount --bind "$BOX/sysfs" /sys/fs
 
     # Logs each call, and what was installed at that moment. "fail.<command>"
     # makes a command fail.
@@ -41,6 +44,11 @@ if [ "$1" != show ]; then
 fi
 [ ! -e "$BOX/fail.$1" ] || { echo "systemctl $1 broke" >&2; exit 4; }
 case "$1" in
+    enable|disable|restart)
+        [ -e "$units/face-auth.socket" ] \
+            || { echo "Failed to $1 unit: Unit face-auth.socket does not exist" >&2; exit 1; } ;;
+esac
+case "$1" in
     enable) mkdir -p "$(dirname "$wants")" && ln -sf "$units/face-auth.socket" "$wants" ;;
     disable) rm -f "$wants" ;;
 esac
@@ -52,8 +60,10 @@ STUB
 }
 
 assert_covered() {
-    local pair dir backing
-    for pair in /etc:etc /etc/pam.d:pam.d "$UNITS:units" /usr/lib:lib /usr/lib/pam.d:vendor /run:run; do
+    local pair dir backing libexec=()
+    [ ! -d /usr/libexec ] || libexec=(/usr/libexec:libexec)
+    for pair in /etc:etc /etc/pam.d:pam.d "$UNITS:units" /usr/lib:lib /usr/lib/pam.d:vendor \
+                /run:run /sys/fs:sysfs "${libexec[@]}"; do
         dir="${pair%%:*}" backing="$BOX/${pair#*:}"
         mountpoint -q "$dir" || { echo "ABORT: $dir is not covered"; exit 99; }
         touch "$dir/.authface-test"
@@ -81,6 +91,7 @@ fail() {
 }
 
 expect_status() { [ "$STATUS" -eq "$1" ] || fail "expected exit $1"; }
+silent() { [ ! -s "$OUT" ] || fail "expected no output"; }
 said() { grep -qiE -- "$1" "$OUT" || fail "output does not match: $1"; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ] || fail "$1 should not exist"; }
 same() { cmp -s "$1" "$2" || fail "$1 differs from $2"; }
@@ -143,6 +154,37 @@ case_reinstall_changes_nothing() {
     same "$BOX/first" "$BOX/second"
 }
 
+case_reinstall_keeps_the_socket_running() {
+    installed
+    echo "# old" | tee -a "$SERVICE" >/dev/null
+    run install
+    expect_status 0
+    expect_log "daemon-reload pam=yes socket=yes service=yes
+enable --now face-auth.socket pam=yes socket=yes service=yes"
+}
+
+# An active socket keeps its old settings until it is restarted.
+case_changed_socket_is_restarted() {
+    installed
+    rm "$PAM_FILE"
+    echo "# old" >>"$SOCKET"
+    run install
+    expect_status 0
+    expect_log "daemon-reload pam=no socket=yes service=yes
+enable --now face-auth.socket pam=no socket=yes service=yes
+restart face-auth.socket pam=no socket=yes service=yes"
+}
+
+case_restart_failure_means_no_pam_file() {
+    installed
+    echo "# old" >>"$SOCKET"
+    touch "$BOX/fail.restart"
+    run install
+    expect_status 1
+    absent "$PAM_FILE"
+    units_gone
+}
+
 case_reinstall_updates_our_files() {
     installed
     echo "# old" | tee -a "$SOCKET" "$SERVICE" "$PAM_FILE" >/dev/null
@@ -162,16 +204,30 @@ skipped() {
     absent "$BOX/systemctl.log"
 }
 
-case_skips_without_greeter() { rm "$GREETER"; skipped; }
-case_skips_greeter_without_kde_face() { greeter "kde-fingerprintkde-smartcard" "$GREETER"; skipped; }
-case_skips_without_kde_pam_file() { rm /usr/lib/pam.d/kde; skipped; }
-case_skips_without_systemctl() { rm "$BOX/bin/systemctl"; skipped; }
-case_skips_when_systemd_is_not_running() { touch "$BOX/fail.show"; skipped; }
+# Without a KDE lock screen there is nothing to tell the user.
+case_skips_without_greeter() { rm "$GREETER"; skipped; silent; }
+case_skips_greeter_without_kde_face() {
+    greeter "kde-fingerprintkde-smartcard" "$GREETER"
+    skipped
+    said "KDE lock screen.*does not support"
+}
+case_skips_without_kde_pam_file() { rm /usr/lib/pam.d/kde; skipped; said "PAM file"; }
+case_skips_without_systemctl() { rm "$BOX/bin/systemctl"; skipped; said "systemd is not running"; }
+case_skips_when_systemd_is_not_running() { touch "$BOX/fail.show"; skipped; said "systemd is not running"; }
 
 case_skips_with_selinux() {
     printf '#!/bin/bash\nexit 0\n' >"$BOX/bin/selinuxenabled"
     chmod +x "$BOX/bin/selinuxenabled"
     skipped
+    said "SELinux"
+}
+
+# selinuxenabled is not always installed.
+case_skips_with_selinux_without_its_tools() {
+    mkdir /sys/fs/selinux
+    echo 1 >/sys/fs/selinux/enforce
+    skipped
+    said "SELinux"
 }
 
 case_installs_with_selinux_off() {
@@ -196,7 +252,7 @@ case_greeter_in_multiarch_libexec() {
 }
 
 case_greeter_in_libexec() {
-    [ -d /usr/libexec ] || return 0
+    [ -d /usr/libexec ] || { echo "SKIP: there is no /usr/libexec here"; return 0; }
     rm "$GREETER"
     greeter "kde-face" /usr/libexec/kscreenlocker_greet
     run install
@@ -317,6 +373,42 @@ case_remove_reports_a_socket_that_does_not_stop() {
     units_gone
 }
 
+# What an interrupted removal can leave.
+case_remove_finishes_with_only_the_service_left() {
+    installed
+    rm "$PAM_FILE" "$SOCKET" "$UNITS/sockets.target.wants/face-auth.socket"
+    run remove
+    expect_status 0
+    expect_log "daemon-reload pam=no socket=no service=no"
+    units_gone
+}
+
+case_remove_finishes_with_only_the_socket_left() {
+    installed
+    rm "$PAM_FILE" "$SERVICE"
+    run remove
+    expect_status 0
+    units_gone
+}
+
+# The socket unit goes last: without it the socket could not be stopped again.
+case_interrupted_remove_can_be_finished() {
+    installed
+    cat >"$BOX/bin/rm" <<STUB
+#!/bin/bash
+"$TOP/tools/rm" "\$@"
+[[ "\${*: -1}" != "$UNITS"/face-auth* ]] || kill -KILL \$PPID
+STUB
+    chmod +x "$BOX/bin/rm"
+    run remove
+    [ "$STATUS" -eq 137 ] || fail "expected the script to be killed"
+    [ -e "$SOCKET" ] || fail "the socket unit was deleted first"
+    rm "$BOX/bin/rm"
+    run remove
+    expect_status 0
+    units_gone
+}
+
 case_remove_nothing_installed() {
     echo "auth required pam_howdy.so" >"$VENDOR_FILE"
     snapshot >"$BOX/before"
@@ -352,7 +444,7 @@ case_bad_arguments() {
 }
 
 case_units_are_valid() {
-    [ -x /usr/bin/systemd-analyze ] || { echo "SKIP: no systemd-analyze"; return 0; }
+    [ -x /usr/bin/systemd-analyze ] || { echo "SKIP: systemd-analyze is not installed"; return 0; }
     mkdir "$BOX/verify"
     cp "$TOP/repo/systemd/face-auth.socket" "$BOX/verify/"
     sed 's|^ExecStart=/usr/local/bin/face-auth |ExecStart=/usr/bin/true |' \
@@ -375,7 +467,10 @@ if [ "${1:-}" = --inside ]; then
     cp "$BOX/bin/systemctl" "$BOX/systemctl.stub"
     assert_covered
     # This computer's own greeter must not decide what the script does.
-    find /usr/lib/kscreenlocker_greet /usr/lib/*/libexec/kscreenlocker_greet -delete 2>/dev/null || true
+    for file in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
+                /usr/lib/*/libexec/kscreenlocker_greet; do
+        [ ! -e "$file" ] || rm "$file"
+    done
     supported
     [ "$3" != probe ] || exit 0
     "case_$3"
@@ -413,6 +508,7 @@ rm -f "$TOP/tools/systemctl" "$TOP/tools/selinuxenabled"
 # What the script would change if a case escaped its namespace.
 real_system() {
     find /etc/pam.d /usr/lib/pam.d /etc/systemd/system /run/face-auth.sock \
+        /usr/libexec "$GREETER" /usr/lib/*/libexec \
         -printf '%p %y %m %u:%g %s %T@ %l\n' 2>/dev/null | sort
 }
 real_system >"$TOP/real.before" || true
@@ -429,7 +525,11 @@ done
 for name in $CASES; do
     name="${name#case_}"
     if wait "${PIDS[$name]}"; then
-        echo "ok   ${name//_/ }"
+        if grep -q '^SKIP: ' "$TOP/$name.log"; then
+            echo "skip ${name//_/ } ($(sed -n 's/^SKIP: //p' "$TOP/$name.log"))"
+        else
+            echo "ok   ${name//_/ }"
+        fi
     else
         echo "FAIL ${name//_/ }"
         cat "$TOP/$name.log"
