@@ -114,6 +114,8 @@ This stores your login password, encrypted with this computer's TPM, so that
 KWallet can open after a face login.
 
   - Anyone with root access on this computer can recover it.
+  - So can whoever fools the face scan, where sudo accepts a face (deploy.sh
+    sets that up): sudo gives them root access.
   - Without disk encryption, someone who steals the whole computer probably can too.
   - After you change your password, run this command again.
 

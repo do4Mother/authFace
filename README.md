@@ -443,10 +443,14 @@ password to KWallet, as if you had typed it.
 
 - **Anyone with root access on this computer can recover your login password.**
 - **Without disk encryption, someone who steals the whole computer probably can
-  too**, by changing the system on its disk. The disk alone, or a copy of it, is
-  not enough.
-- **Whoever passes the face scan also gets your wallet**, with every password in
-  it. The scan has no depth check, so a good print or a mask may fool it.
+  too**, by changing the system on its disk or by starting another system on the
+  computer. The disk alone, or a copy of it, is not enough.
+- **Whoever fools the face scan gets your wallet, and usually your login password
+  too.** At the login screen, a face match opens the wallet, with every password
+  in it. Where `sudo` accepts a face, which `deploy.sh` sets up, a face match for
+  an account that may use `sudo` also gives root access, and root can decrypt the
+  stored login password. The scan has no depth check, so a good print or a mask
+  may fool it.
 
 **What you need:**
 
@@ -481,12 +485,12 @@ The commands work on the account that ran `sudo`. For another account, add
   be opened.
 
 The stored password is used only after a face match at the login screen, never
-when you type a password and never for `sudo`. If it cannot be used, the login
-still works, at most 3 seconds later, and KWallet asks for its password. The
-reason is in the system log:
+when you type a password and never to answer a `sudo` prompt. If it cannot be
+used, the login still works, at most 3 seconds later, and KWallet asks for its
+password. The reason is in the system log:
 
 ```bash
-journalctl -b | grep "stored password for user"
+sudo journalctl -b | grep "stored password for user"
 # stored password for user <user> not used: <reason>
 ```
 
@@ -520,6 +524,13 @@ block by hand:
 5. Check that `grep authface /etc/pam.d/plasmalogin` shows at most a
    `# authface-created` comment, which is harmless. Then log in with your password
    to test it, before you log out of the TTY.
+
+Removing face login, with the command or by hand, does not delete a stored login
+password. If you stored one, delete it too:
+
+```bash
+sudo face-wallet remove
+```
 
 ## Lock Screen Scan Indicator (GNOME Shell extension)
 
@@ -643,7 +654,7 @@ echo $?   # 0 = match, 1 = no match, 2 = error
 
 # KWallet still asks after a face login: is a password stored, and was it used?
 sudo face-wallet status
-journalctl -b | grep "stored password for user"
+sudo journalctl -b | grep "stored password for user"
 
 # Raise the capture timeout (note the _MS suffix)
 FACE_AUTH_CAPTURE_TIMEOUT_MS=10000 sudo face-auth --verify $USER
@@ -724,8 +735,9 @@ A user config may only make matching *stricter*. To loosen it, lower
 - **Face templates are root-owned.** `/var/lib/face-auth` is mode `0700`,
   root:root, with templates at `0600`. Whatever can write a template decides
   whose face unlocks that account, so enrolment goes through `sudo`/`pkexec`.
-- **A stored login password is only as safe as root on this computer.** It exists
-  only if you ran `face-wallet store`. It is encrypted with the TPM, in
+- **A stored login password is only as safe as root on this computer.** Where
+  `sudo` accepts a face, that means only as safe as the face scan. It exists only
+  if you ran `face-wallet store`. It is encrypted with the TPM, in
   `/var/lib/face-auth/<user>/password.cred` (`0600`, root:root). See
   [the risks](#opening-kwallet-after-a-face-login).
 - **The PAM path trusts only `/etc/face-auth.toml`.** A user's own config may

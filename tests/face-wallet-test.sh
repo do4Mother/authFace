@@ -237,6 +237,7 @@ case_store() {
     expect_status 0
     said "encrypted with this computer's TPM"
     said "Anyone with root access on this computer can recover it."
+    said "So can whoever fools the face scan, where sudo accepts a face"
     said "To undo: sudo face-wallet remove"
     mode_is 600 "$CRED"
     mode_is 700 "$STORE/tester"

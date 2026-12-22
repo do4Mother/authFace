@@ -49,10 +49,13 @@ is used in place of our own TPM code.
   works while the Secure Boot settings are unchanged (PCR 7). A copied or removed
   disk is not enough.
 - **Root can recover the password**, and so can someone who steals the whole
-  laptop and alters its system, because the disk is not encrypted. Disk
+  laptop and alters its system or starts another one on it, because the disk is
+  not encrypted. Disk
   encryption would largely close that gap.
-- Whoever passes the face match also gets the wallet. There is no depth check, so
-  this raises the cost of a fooled scan.
+- Whoever passes the face match also gets the wallet. Where `sudo` accepts a face,
+  which `deploy.sh` sets up, a match for an account that may use `sudo` also gives
+  root, and with it the login password itself. There is no depth check, so this
+  raises the cost of a fooled scan. `store` says so before asking.
 - A change to Secure Boot settings, and some firmware updates, make the stored
   copy unusable. The user stores it again.
 
@@ -62,7 +65,7 @@ is used in place of our own TPM code.
 (`wallet/face-wallet`). `--user` defaults to the user who called `sudo`. `store` asks
 for the password without showing it, checks that it is the account's current one,
 and pipes it to `systemd-creds encrypt` with the `host+tpm2` key and PCR 7. It
-states the root and theft limits above before asking.
+states the root, face scan and theft limits above before asking.
 
 **Storage.** One root-only file (0600) per account beside the face templates in
 `/var/lib/face-auth`, tied to the account by its credential name.

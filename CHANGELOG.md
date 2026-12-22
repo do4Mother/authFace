@@ -70,9 +70,10 @@ Three issues combined into a local privilege escalation on a deployed system.
   handle both.
 - **KWallet can open after a face login**, if you choose to. `sudo face-wallet
   store` stores your login password, encrypted with the computer's TPM 2, and the
-  login module passes it on after a face match. Root can recover that password,
-  and so probably can someone who steals a computer without disk encryption; read
-  the README before you use it. Without it KWallet asks for its password as
+  login module passes it on after a face match. Root can recover that password.
+  So can whoever fools the face scan where `sudo` accepts a face, and probably
+  someone who steals a computer without disk encryption. Read the README before
+  you use it. Without it KWallet asks for its password as
   before. `sudo face-wallet remove` undoes it, and `uninstall.sh` always deletes
   stored passwords. Not yet tested with a real TPM on a real login screen.
 - `face-auth` exits 2 for a setup error or a declined session, and 1 only for a

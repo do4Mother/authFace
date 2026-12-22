@@ -64,9 +64,26 @@ if [ "$GUI_ONLY" = true ]; then
     exit 0
 fi
 
+# ---- Stored login passwords ----
+#
+# These always go, also without --purge, and first, so that no later failure can
+# leave them behind. Looking for the files covers users whose account is gone
+# and what an interrupted `face-wallet store` left.
+
+# stored_passwords <find actions...> — never follows links inside the store.
+stored_passwords() {
+    [ -d "$VAR_DIR" ] || return 0
+    find -P "$VAR_DIR/" -mindepth 2 -maxdepth 2 ! -type d \
+        \( -name password.cred -o -name '.password.cred.*' \) "$@"
+}
+
+echo "Removing stored login passwords..."
+PASSWORDS_LEFT=false
+PASSWORDS_REMOVED="$(stored_passwords -delete -print)" || PASSWORDS_LEFT=true
+
 # ---- Login managers ----
 #
-# The PAM files are cleaned before anything is deleted, and the module is only
+# The PAM files are cleaned before any program is deleted, and the module is only
 # deleted once nothing in /etc/pam.d mentions it.
 
 # Does this file mention the module? One that cannot be read counts as if it
@@ -115,22 +132,6 @@ if [ "${#KEEP_REASONS[@]}" -eq 0 ]; then
     rm -f "$MODULE"
 fi
 
-# ---- Stored login passwords ----
-#
-# These always go, also without --purge. Looking for the files covers users
-# whose account is gone and what an interrupted `face-wallet store` left.
-
-# stored_passwords <find actions...> — never follows links inside the store.
-stored_passwords() {
-    [ -d "$VAR_DIR" ] || return 0
-    find -P "$VAR_DIR/" -mindepth 2 -maxdepth 2 ! -type d \
-        \( -name password.cred -o -name '.password.cred.*' \) "$@"
-}
-
-echo "Removing stored login passwords..."
-PASSWORDS_LEFT=false
-PASSWORDS_REMOVED="$(stored_passwords -delete -print)" || PASSWORDS_LEFT=true
-
 echo "Removing binaries..."
 rm -f "$BIN_DIR/face-auth"
 rm -f "$BIN_DIR/face-enroll"
@@ -168,13 +169,14 @@ done
 echo "Removing SELinux policy module..."
 semodule -r face_auth 2>/dev/null || true
 
+PURGE_FAILED=false
 echo ""
 if [ "$PURGE" = true ]; then
     echo "Removing user embeddings..."
     if rm -rf /var/lib/face-auth/; then
         PASSWORDS_LEFT=false
-    elif [ "$PASSWORDS_LEFT" = false ]; then
-        exit 1
+    else
+        PURGE_FAILED=true
     fi
 else
     echo "Note: User embeddings in /var/lib/face-auth/ were preserved."
@@ -186,7 +188,10 @@ if [ "$PASSWORDS_LEFT" = false ] && [ -n "$PASSWORDS_REMOVED" ]; then
     echo "The stored login passwords (for KWallet) were removed."
 fi
 
-if [ "$PASSWORDS_LEFT" = true ] || [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
+NOT_FINISHED=false
+if [ "$PASSWORDS_LEFT" = true ] || [ "$PURGE_FAILED" = true ] \
+    || [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
+    NOT_FINISHED=true
     echo ""
     echo "=== Uninstall is NOT finished ==="
 fi
@@ -197,6 +202,12 @@ if [ "$PASSWORDS_LEFT" = true ]; then
     stored_passwords -printf '  %p\n' || true
     echo "The error is shown above. Delete the files as root, or solve the problem"
     echo "and run uninstall.sh again with sudo."
+fi
+
+if [ "$PURGE_FAILED" = true ]; then
+    echo ""
+    echo "Deleting $VAR_DIR, where the face templates are, failed. The error is"
+    echo "shown above. Solve the problem and run uninstall.sh --purge again with sudo."
 fi
 
 if [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
@@ -216,7 +227,7 @@ if [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
     echo "  2. Run uninstall.sh again, from a complete copy of the repository."
 fi
 
-if [ "$PASSWORDS_LEFT" = true ] || [ "${#KEEP_REASONS[@]}" -gt 0 ]; then
+if [ "$NOT_FINISHED" = true ]; then
     exit 1
 fi
 

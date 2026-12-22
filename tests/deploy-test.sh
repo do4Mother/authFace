@@ -760,6 +760,45 @@ case_uninstall_purge() {
     absent /var/lib/face-auth
 }
 
+# Nothing that goes wrong with the login managers or the module may come first.
+case_uninstall_deletes_passwords_first() {
+    installed
+    store_password anna ben
+    mount --bind "$MODULE" "$MODULE"
+    uninstall
+    expect_failure
+    present "$MODULE"
+    only_faces_left anna ben
+}
+
+case_uninstall_reports_failed_purge() {
+    installed
+    store_password anna ben
+    edit_block
+    mount --bind /var/lib/face-auth/anna/embeddings.bin /var/lib/face-auth/anna/embeddings.bin
+    uninstall --purge
+    expect_failure
+    only_faces_left anna
+    absent /var/lib/face-auth/ben
+    said "uninstall is not finished"
+    said "deleting /var/lib/face-auth, .*failed"
+    said "stored login passwords.*were removed"
+    said "$MODULE was kept"
+    not_said "uninstall complete"
+
+    # On its own it is a failure too.
+    sed -i /pam_mine/d /etc/pam.d/plasmalogin
+    uninstall --purge
+    expect_failure
+    said "deleting /var/lib/face-auth, .*failed"
+    not_said "uninstall complete|was kept"
+
+    umount /var/lib/face-auth/anna/embeddings.bin
+    uninstall --purge
+    expect_status 0
+    absent /var/lib/face-auth
+}
+
 case_uninstall_stays_inside_the_store() {
     installed
     store_password anna
