@@ -8,12 +8,14 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PAM_SUCCESS: c_int = 0;
@@ -95,6 +97,14 @@ fn sigchld_is_ignored() -> bool {
     }
 }
 
+fn account_name() -> CString {
+    unsafe {
+        let account = libc::getpwuid(libc::getuid());
+        assert!(!account.is_null(), "the test user has no passwd entry");
+        CStr::from_ptr((*account).pw_name).to_owned()
+    }
+}
+
 /// Not a test of its own: the process that hosts one PAM transaction for
 /// `Case::run`. Does nothing in an ordinary test run.
 #[test]
@@ -115,10 +125,7 @@ fn transaction_child() {
         }
         assert_eq!(libc::dup2(2, LEAKED_FD), LEAKED_FD);
 
-        let account = libc::getpwuid(libc::getuid());
-        assert!(!account.is_null(), "the test user has no passwd entry");
-        let user = CStr::from_ptr((*account).pw_name).to_owned();
-
+        let user = account_name();
         let mut pamh = ptr::null_mut();
         assert_eq!(
             pam_start_confdir(
@@ -206,6 +213,71 @@ fn write_script(path: &Path, body: &str) {
 /// script can fail with "text file busy".
 static SCRIPTS_AND_SPAWN: Mutex<()> = Mutex::new(());
 
+/// Makes `command` see `file` as /etc/shadow, in user and mount namespaces of
+/// its own. The real file is neither read nor changed, and the module under
+/// test needs no hook for it.
+fn replace_shadow(command: &mut Command, file: &Path) {
+    let file = CString::new(file.as_os_str().as_bytes()).unwrap();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let uid_map = format!("{uid} {uid} 1");
+    let gid_map = format!("{gid} {gid} 1");
+
+    fn write_proc(path: &CStr, data: &[u8]) -> io::Result<()> {
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 || libc::write(fd, data.as_ptr().cast(), data.len()) != data.len() as isize {
+                return Err(io::Error::last_os_error());
+            }
+            libc::close(fd);
+        }
+        Ok(())
+    }
+
+    // SAFETY: the closure only makes system calls and does not allocate.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            write_proc(c"/proc/self/setgroups", b"deny")?;
+            write_proc(c"/proc/self/uid_map", uid_map.as_bytes())?;
+            write_proc(c"/proc/self/gid_map", gid_map.as_bytes())?;
+            let mounted = libc::mount(
+                file.as_ptr(),
+                c"/etc/shadow".as_ptr(),
+                ptr::null(),
+                libc::MS_BIND,
+                ptr::null(),
+            );
+            if mounted != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Some systems forbid unprivileged user namespaces. The unit tests in
+/// decide.rs still cover the decision there.
+fn can_replace_shadow() -> bool {
+    static POSSIBLE: OnceLock<bool> = OnceLock::new();
+    *POSSIBLE.get_or_init(|| {
+        let dir = TempDir::new("namespace-probe");
+        let file = dir.0.join("shadow");
+        fs::write(&file, "").unwrap();
+        let mut command = Command::new("true");
+        replace_shadow(&mut command, &file);
+        let _guard = SCRIPTS_AND_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        match command.status() {
+            Ok(status) => status.success(),
+            Err(error) => {
+                eprintln!("SKIPPED: cannot replace /etc/shadow in a namespace: {error}");
+                false
+            }
+        }
+    })
+}
+
 struct Case<'a> {
     name: &'a str,
     password: &'a str,
@@ -215,6 +287,9 @@ struct Case<'a> {
     module: PathBuf,
     preauth: &'a str,
     host_env: &'a [(&'a str, &'a str)],
+    /// Contents of /etc/shadow, with USER for the test account. `None` leaves
+    /// the real one, which the tests have no permission to read.
+    shadow: Option<&'a str>,
 }
 
 struct Outcome {
@@ -245,6 +320,7 @@ impl<'a> Case<'a> {
             module: module_path(),
             preauth: "pam_permit.so",
             host_env: &[],
+            shadow: None,
         }
     }
 
@@ -271,9 +347,11 @@ impl<'a> Case<'a> {
             ),
         )
         .unwrap();
+        // Like pam_faillock authfail in the real file, a failure here ends the
+        // stack it is in.
         fs::write(
             confdir.join("system-login"),
-            format!("auth required pam_exec.so expose_authtok {root}/check-password\n"),
+            format!("auth requisite pam_exec.so expose_authtok {root}/check-password\n"),
         )
         .unwrap();
 
@@ -289,6 +367,12 @@ impl<'a> Case<'a> {
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
+        if let Some(shadow) = self.shadow {
+            let file = dir.0.join("shadow");
+            let user = account_name();
+            fs::write(&file, shadow.replace("USER", user.to_str().unwrap())).unwrap();
+            replace_shadow(&mut command, &file);
+        }
 
         let mut child = {
             let _guard = SCRIPTS_AND_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,6 +442,9 @@ fn wrong_password_fails() {
     assert_ne!(out.auth, PAM_SUCCESS);
     assert!(!out.wrote("helper-ran"));
     assert!(out.wrote("password-marker"));
+    // `substack` lets later modules such as pam_kwallet5 run after a failure.
+    // The login fails all the same.
+    assert!(out.wrote("after-marker"));
 }
 
 #[test]
@@ -366,6 +453,73 @@ fn setup_error_reaches_password_check() {
     assert_ne!(out.auth, PAM_SUCCESS);
     assert!(out.wrote("helper-ran"));
     assert!(out.wrote("password-marker"));
+}
+
+#[test]
+fn no_verdict_is_rejected_when_the_account_has_a_password() {
+    if !can_replace_shadow() {
+        return;
+    }
+    for (name, helper, hash) in [
+        ("exit-2", "exit 2", "$y$fake"),
+        ("exit-2-locked", "exit 2", "!"),
+        ("crash", "kill -9 $$", "$y$fake"),
+        ("timeout", "sleep 30", "$y$fake"),
+    ] {
+        let shadow = format!("USER:{hash}:20000::::::\n");
+        let out = Case {
+            timeout: 1,
+            shadow: Some(&shadow),
+            ..Case::new(name, "", helper)
+        }
+        .run();
+        assert_eq!(out.auth, PAM_AUTH_ERR, "{name}");
+        assert!(out.wrote("helper-ran"), "{name}");
+        assert!(!out.wrote("password-marker"), "{name}");
+    }
+}
+
+#[test]
+fn no_verdict_reaches_password_check_when_no_password_is_known() {
+    if !can_replace_shadow() {
+        return;
+    }
+    for (name, shadow) in [
+        ("empty-hash", "USER::20000::::::\n"),
+        ("no-entry", "someone-else:$y$fake:20000::::::\n"),
+    ] {
+        let out = Case {
+            shadow: Some(shadow),
+            ..Case::new(name, "", "exit 2")
+        }
+        .run();
+        assert!(out.wrote("helper-ran"), "{name}");
+        assert!(out.wrote("password-marker"), "{name}");
+    }
+}
+
+#[test]
+fn known_password_does_not_affect_typed_password_or_match() {
+    if !can_replace_shadow() {
+        return;
+    }
+    let shadow = Some("USER:$y$fake:20000::::::\n");
+    let typed = Case {
+        shadow,
+        ..Case::new("typed-known", "secret", "exit 2")
+    }
+    .run();
+    assert_eq!(typed.auth, PAM_SUCCESS);
+    assert!(!typed.wrote("helper-ran"));
+    assert!(typed.wrote("password-marker"));
+
+    let matched = Case {
+        shadow,
+        ..Case::new("match-known", "", "exit 0")
+    }
+    .run();
+    assert_eq!(matched.auth, PAM_SUCCESS);
+    assert!(!matched.wrote("password-marker"));
 }
 
 #[test]

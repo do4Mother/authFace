@@ -21,7 +21,7 @@ Reference machine: Ryzen AI 9 365, CachyOS, Plasma 6.8.4, Plasma Login Manager.
 | Enter on an empty password, face matches | Logged in |
 | Enter on an empty password, no match | Rejected; try again or type the password. Not counted as a wrong password |
 | Password typed | Checked immediately, with no face scan |
-| No camera, no enrolled face, or authFace error | Password works as before |
+| Enter on an empty password, but no camera, no enrolled face, or authFace error | Rejected; type the password. Not counted as a wrong password. An account without a password, or whose hash cannot be read, goes to the password check instead |
 
 Until step 2, KWallet still asks for its password after a face login.
 
@@ -63,8 +63,14 @@ Capture and matching stay in the static `face-auth` binary, run as a child
 process with a clean environment and a hard timeout.
 
 - Password typed: keep it for the next module and return "ignore".
-- Empty password: run `face-auth`. Return success on a match, an
-  authentication failure on no match, and "ignore" on setup errors.
+- Empty password: run `face-auth`. Return success on a match and an
+  authentication failure on no match.
+- No verdict (setup error, timeout or crash): look up the account's shadow
+  entry. If its hash is not empty, return an authentication failure, because the
+  empty password cannot succeed and faillock would count it. If the hash is
+  empty or unreadable, or there is no entry, return "ignore", so that accounts
+  without a password still work. *(Amended after the final review: "ignore" on
+  every setup error let three empty Enters lock the account.)*
 - `face-auth` gets distinct exit codes for "no match" and "setup error". Both
   stay non-zero, so existing `pam_exec` lines keep working.
 

@@ -19,7 +19,7 @@ pub enum HelperResult {
 pub enum Outcome {
     Success,
     AuthErr,
-    /// No verdict on the face: PAM moves on to the password check.
+    /// PAM moves on to the password check.
     Ignore,
 }
 
@@ -51,12 +51,22 @@ pub fn parse_args<'a>(args: impl Iterator<Item = &'a str>) -> Options {
     }
 }
 
-/// Only exit 0 lets anyone in, and only exit 1 rejects.
-pub fn outcome(result: HelperResult) -> Outcome {
+/// Only exit 0 lets anyone in. Without a verdict on the face, `has_password`
+/// says whether the account is known to have a password. If so, the empty one
+/// that was entered cannot succeed, and passing it on would only add a failed
+/// login to pam_faillock. If not, the password check decides, so that accounts
+/// without a password still work.
+pub fn outcome(result: HelperResult, has_password: impl FnOnce() -> bool) -> Outcome {
     match result {
         HelperResult::Exited(0) => Outcome::Success,
         HelperResult::Exited(1) => Outcome::AuthErr,
-        HelperResult::Exited(_) | HelperResult::TimedOut | HelperResult::Failed => Outcome::Ignore,
+        HelperResult::Exited(_) | HelperResult::TimedOut | HelperResult::Failed => {
+            if has_password() {
+                Outcome::AuthErr
+            } else {
+                Outcome::Ignore
+            }
+        }
     }
 }
 
@@ -66,15 +76,25 @@ mod tests {
 
     #[test]
     fn outcome_mapping() {
-        assert_eq!(outcome(HelperResult::Exited(0)), Outcome::Success);
-        assert_eq!(outcome(HelperResult::Exited(1)), Outcome::AuthErr);
-        for result in [
-            HelperResult::Exited(2),
-            HelperResult::Exited(101),
-            HelperResult::TimedOut,
-            HelperResult::Failed,
+        use HelperResult::*;
+        for (result, with_password, without) in [
+            (Exited(0), Outcome::Success, Outcome::Success),
+            (Exited(1), Outcome::AuthErr, Outcome::AuthErr),
+            (Exited(2), Outcome::AuthErr, Outcome::Ignore),
+            (Exited(101), Outcome::AuthErr, Outcome::Ignore),
+            (Exited(-1), Outcome::AuthErr, Outcome::Ignore),
+            (TimedOut, Outcome::AuthErr, Outcome::Ignore),
+            (Failed, Outcome::AuthErr, Outcome::Ignore),
         ] {
-            assert_eq!(outcome(result), Outcome::Ignore, "{result:?}");
+            assert_eq!(outcome(result, || true), with_password, "{result:?}");
+            assert_eq!(outcome(result, || false), without, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn a_verdict_needs_no_password_lookup() {
+        for code in [0, 1] {
+            outcome(HelperResult::Exited(code), || panic!("looked up"));
         }
     }
 

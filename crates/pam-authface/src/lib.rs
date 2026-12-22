@@ -2,13 +2,15 @@
 //!
 //! It is loaded into root login processes, so it does as little as possible
 //! there: the camera and the matching stay in the separate `face-auth` binary.
-//! Whenever there is no verdict on the face it returns `PAM_IGNORE`, which
-//! leaves the password check to decide.
+//! A typed password always gets `PAM_IGNORE`, which leaves the password check to
+//! decide. So does a scan without a verdict, unless the account is known to have
+//! a password: the empty one cannot succeed then, so it is rejected here.
 
 pub mod decide;
 pub mod helper;
+mod shadow;
 
-use decide::{HelperResult, Outcome};
+use decide::{HelperResult, Options, Outcome};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -80,7 +82,8 @@ unsafe fn authenticate(pamh: *mut PamHandle, argc: c_int, argv: *const *const c_
     if pam_get_user(pamh, &mut user, ptr::null()) != PAM_SUCCESS || user.is_null() {
         return PAM_IGNORE;
     }
-    let Ok(user) = CStr::from_ptr(user).to_str() else {
+    let account = CStr::from_ptr(user);
+    let Ok(user) = account.to_str() else {
         return PAM_IGNORE;
     };
 
@@ -104,30 +107,37 @@ unsafe fn authenticate(pamh: *mut PamHandle, argc: c_int, argv: *const *const c_
     let opts = decide::parse_args(args);
 
     let result = helper::run(&opts, user, rhost);
-    match result {
-        HelperResult::TimedOut => log_error(
-            pamh,
-            &format!(
-                "{} was killed after {} seconds",
-                opts.helper.display(),
-                opts.timeout.as_secs()
-            ),
-        ),
-        HelperResult::Failed => log_error(
-            pamh,
-            &format!("{} could not be run or crashed", opts.helper.display()),
-        ),
-        HelperResult::Exited(_) => {}
-    }
-    match decide::outcome(result) {
+    log_result(pamh, result, &opts, user);
+    match decide::outcome(result, || shadow::has_password(account)) {
         Outcome::Success => PAM_SUCCESS,
         Outcome::AuthErr => PAM_AUTH_ERR,
         Outcome::Ignore => PAM_IGNORE,
     }
 }
 
-unsafe fn log_error(pamh: *const PamHandle, message: &str) {
+/// One line per scan. The password must never appear here.
+unsafe fn log_result(pamh: *const PamHandle, result: HelperResult, opts: &Options, user: &str) {
+    let helper = opts.helper.display();
+    let (priority, message) = match result {
+        HelperResult::Exited(0) => (libc::LOG_NOTICE, format!("face match for user {user}")),
+        HelperResult::Exited(1) => (libc::LOG_NOTICE, format!("no face match for user {user}")),
+        HelperResult::Exited(code) => (
+            libc::LOG_WARNING,
+            format!("no face verdict for user {user}: {helper} exited with code {code}"),
+        ),
+        HelperResult::TimedOut => (
+            libc::LOG_ERR,
+            format!(
+                "no face verdict for user {user}: {helper} was killed after {} seconds",
+                opts.timeout.as_secs()
+            ),
+        ),
+        HelperResult::Failed => (
+            libc::LOG_ERR,
+            format!("no face verdict for user {user}: {helper} could not be run or crashed"),
+        ),
+    };
     if let Ok(message) = CString::new(message) {
-        pam_syslog(pamh, libc::LOG_ERR, c"%s".as_ptr(), message.as_ptr());
+        pam_syslog(pamh, priority, c"%s".as_ptr(), message.as_ptr());
     }
 }
