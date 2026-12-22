@@ -290,6 +290,11 @@ struct Case<'a> {
     /// Contents of /etc/shadow, with USER for the test account. `None` leaves
     /// the real one, which the tests have no permission to read.
     shadow: Option<&'a str>,
+    /// Whether the test account has a stored password.
+    stored: bool,
+    /// Shell run by the fake systemd-creds, after it has written `decrypt-ran`
+    /// and `decrypt-args`. Empty means that the program does not exist.
+    decrypt: &'a str,
 }
 
 struct Outcome {
@@ -321,6 +326,17 @@ impl<'a> Case<'a> {
             preauth: "pam_permit.so",
             host_env: &[],
             shadow: None,
+            stored: false,
+            decrypt: "",
+        }
+    }
+
+    /// A match for an account with a stored password.
+    fn stored(name: &'a str, decrypt: &'a str) -> Self {
+        Case {
+            stored: true,
+            decrypt,
+            ..Case::new(name, "", "exit 0")
         }
     }
 
@@ -330,17 +346,18 @@ impl<'a> Case<'a> {
         let confdir = dir.0.join("pam.d");
         fs::create_dir(&confdir).unwrap();
 
-        // The installed block, with only the helper's scratch settings added
-        // and faillock replaced: it needs root-owned state.
+        // The installed block, with only the scratch settings added and faillock
+        // replaced: it needs root-owned state.
         fs::write(
             confdir.join("authface-test"),
             format!(
                 "auth requisite pam_nologin.so\n\
                  auth requisite pam_shells.so\n\
                  auth requisite {preauth}\n\
-                 auth [success=1 auth_err=die default=ignore] {module} helper={root}/helper timeout={timeout}\n\
+                 auth [success=1 auth_err=die default=ignore] {module} helper={root}/helper timeout={timeout} \
+                 decryptor={root}/decrypt password_dir={root}/store\n\
                  auth substack system-login\n\
-                 auth optional pam_exec.so {root}/after\n",
+                 auth optional pam_exec.so expose_authtok {root}/after\n",
                 preauth = self.preauth,
                 module = self.module.display(),
                 timeout = self.timeout,
@@ -354,6 +371,12 @@ impl<'a> Case<'a> {
             format!("auth requisite pam_exec.so expose_authtok {root}/check-password\n"),
         )
         .unwrap();
+
+        if self.stored {
+            let store = dir.0.join("store").join(account_name().to_str().unwrap());
+            fs::create_dir_all(&store).unwrap();
+            fs::write(store.join("password.cred"), "encrypted").unwrap();
+        }
 
         // A file, not a pipe: a helper that survived would hold a pipe open, and
         // waiting for its end would hide the survivor.
@@ -384,7 +407,19 @@ impl<'a> Case<'a> {
                 &dir.0.join("check-password"),
                 &format!(": > {root}/password-marker\n[ \"$(tr -d '\\000')\" = secret ]"),
             );
-            write_script(&dir.0.join("after"), &format!(": > {root}/after-marker"));
+            write_script(
+                &dir.0.join("after"),
+                &format!(": > {root}/after-marker\ntr -d '\\000' > {root}/after-token"),
+            );
+            if !self.decrypt.is_empty() {
+                write_script(
+                    &dir.0.join("decrypt"),
+                    &format!(
+                        "cd {root}\n: > decrypt-ran\nprintf %s \"$*\" > decrypt-args\n{}",
+                        self.decrypt
+                    ),
+                );
+            }
             command.spawn().unwrap()
         };
         let status = child.wait().unwrap();
@@ -624,4 +659,110 @@ fn remote_host_reaches_helper() {
     }
     .run();
     assert_eq!(out.read("rhost"), "203.0.113.5");
+}
+
+#[test]
+fn match_hands_over_stored_password() {
+    let out = Case::stored("handover", r#"printf %s ' s3 crët\n%s" '"#).run();
+    assert_eq!(out.auth, PAM_SUCCESS);
+    assert_eq!(out.read("after-token"), r#" s3 crët\n%s" "#);
+    assert!(!out.wrote("password-marker"));
+}
+
+#[test]
+fn decryptor_gets_the_credential_name() {
+    let out = Case::stored("decrypt-args", "printf s3cret").run();
+    let user = account_name().into_string().unwrap();
+    let store = out.dir.0.join("store").display().to_string();
+    assert_eq!(
+        out.read("decrypt-args"),
+        format!("decrypt --name=authface-{user} {store}/{user}/password.cred -")
+    );
+}
+
+#[test]
+fn nothing_stored_changes_nothing() {
+    let out = Case {
+        stored: false,
+        ..Case::stored("nothing-stored", "printf s3cret")
+    }
+    .run();
+    assert_eq!(out.auth, PAM_SUCCESS);
+    assert!(!out.wrote("decrypt-ran"));
+    assert_eq!(out.read("after-token"), "");
+}
+
+#[test]
+fn stored_password_needs_a_match() {
+    for (name, helper) in [("stored-exit-1", "exit 1"), ("stored-exit-2", "exit 2")] {
+        let out = Case {
+            helper,
+            ..Case::stored(name, "printf s3cret")
+        }
+        .run();
+        assert_ne!(out.auth, PAM_SUCCESS, "{name}");
+        assert!(out.wrote("helper-ran"), "{name}");
+        assert!(!out.wrote("decrypt-ran"), "{name}");
+    }
+}
+
+#[test]
+fn typed_password_ignores_stored_one() {
+    let out = Case {
+        password: "secret",
+        ..Case::stored("typed-stored", "printf s3cret")
+    }
+    .run();
+    assert_eq!(out.auth, PAM_SUCCESS);
+    assert!(!out.wrote("decrypt-ran"));
+    assert_eq!(out.read("after-token"), "secret");
+}
+
+#[test]
+fn failed_decryption_still_logs_in() {
+    for (name, decrypt) in [
+        ("decrypt-fails", "exit 1"),
+        ("decrypt-prints-and-fails", "printf s3cret; exit 1"),
+        ("decrypt-prints-nothing", "exit 0"),
+        ("decrypt-prints-513", "printf %0513d 0"),
+        ("decrypt-prints-nul", "printf 'a\\000b'"),
+        ("decrypt-missing", ""),
+    ] {
+        let out = Case::stored(name, decrypt).run();
+        assert_eq!(out.auth, PAM_SUCCESS, "{name}");
+        assert_eq!(out.wrote("decrypt-ran"), !decrypt.is_empty(), "{name}");
+        assert_eq!(out.read("after-token"), "", "{name}");
+    }
+}
+
+#[test]
+fn longest_password_is_handed_over() {
+    let out = Case::stored("decrypt-prints-511", "printf %0511d 0").run();
+    assert_eq!(out.auth, PAM_SUCCESS);
+    assert_eq!(out.read("after-token"), "0".repeat(511));
+}
+
+#[test]
+fn hanging_decryptor_is_killed() {
+    let out = Case::stored(
+        "decrypt-hangs",
+        "echo $$ > decrypt-pid\nprintf s3cret\nsleep 60",
+    )
+    .run();
+    assert_eq!(out.auth, PAM_SUCCESS);
+    assert_eq!(out.read("after-token"), "");
+    assert!(out.elapsed < Duration::from_secs(5), "{:?}", out.elapsed);
+    let decryptor = PathBuf::from("/proc").join(out.read("decrypt-pid").trim());
+    assert!(
+        !decryptor.exists(),
+        "the decryptor was not killed and reaped"
+    );
+}
+
+#[test]
+fn stored_password_is_not_logged() {
+    let out = Case::stored("not-logged", "printf s3cret").run();
+    // Otherwise there was nothing to leak.
+    assert_eq!(out.read("after-token"), "s3cret");
+    assert!(!out.read("log").contains("s3cret"));
 }

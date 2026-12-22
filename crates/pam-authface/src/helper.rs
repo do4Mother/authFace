@@ -1,9 +1,12 @@
-//! Runs `face-auth` from inside a login process this module does not own.
+//! Runs `face-auth` and the password decryptor from inside a login process this
+//! module does not own.
 
 use crate::decide::{HelperResult, Options};
-use std::io;
+use std::ffi::CStr;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -14,21 +17,33 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// for it.
 const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// libpam accepts passwords of up to 511 bytes and a terminator.
+const SECRET_SIZE: usize = 512;
+
+/// A password, wiped on drop. Boxed, because moving an array would leave copies
+/// behind.
+pub struct Secret(Box<[u8; SECRET_SIZE]>);
+
+impl Secret {
+    pub fn as_c_str(&self) -> &CStr {
+        CStr::from_bytes_until_nul(&self.0[..]).unwrap_or(c"")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // SAFETY: the pointer and the length are those of the buffer.
+        unsafe { libc::explicit_bzero(self.0.as_mut_ptr().cast(), SECRET_SIZE) };
+    }
+}
+
 pub fn run(opts: &Options, user: &str, rhost: Option<&str>) -> HelperResult {
     let mut command = Command::new(&opts.helper);
-    command
-        .env_clear()
-        .env("PAM_USER", user)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        // Its own group, so that a timeout also kills whatever it started.
-        .process_group(0);
+    isolate(&mut command);
+    command.env("PAM_USER", user).stdout(Stdio::null());
     if let Some(rhost) = rhost {
         command.env("PAM_RHOST", rhost);
     }
-    // SAFETY: the closure only makes system calls and does not allocate.
-    unsafe { command.pre_exec(close_inherited_on_exec) };
 
     let Ok(_sigchld) = DefaultSigchld::set() else {
         return HelperResult::Failed;
@@ -47,10 +62,87 @@ pub fn run(opts: &Options, user: &str, rhost: Option<&str>) -> HelperResult {
         Err(_) => HelperResult::Failed,
     };
 
+    kill_and_reap(&mut child);
+    result
+}
+
+/// What `command` prints, if it exits 0 within `timeout` and that is usable as
+/// a password: 1 to 511 bytes without NUL.
+pub fn capture(command: &mut Command, timeout: Duration) -> Option<Secret> {
+    isolate(command);
+    command.stdout(Stdio::piped());
+
+    let _sigchld = DefaultSigchld::set().ok()?;
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    if let Some(secret) = read_secret(&mut child, deadline) {
+        if let Ok(Some(status)) = wait_until(&mut child, deadline) {
+            return status.success().then_some(secret);
+        }
+    }
+    kill_and_reap(&mut child);
+    None
+}
+
+/// Reads until end of file, straight into the buffer that is wiped.
+fn read_secret(child: &mut Child, deadline: Instant) -> Option<Secret> {
+    let mut stdout = child.stdout.take()?;
+    let mut secret = Secret(Box::new([0; SECRET_SIZE]));
+    let mut len = 0;
+    // A full buffer has no room for the terminator, so it is too long.
+    while len < SECRET_SIZE {
+        wait_readable(&stdout, deadline)?;
+        match stdout.read(&mut secret.0[len..]) {
+            Ok(0) => {
+                let usable = len > 0 && !secret.0[..len].contains(&0);
+                return usable.then_some(secret);
+            }
+            Ok(count) => len += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Returns once a read cannot block, or `None` at `deadline`. A plain read could
+/// wait forever, because a grandchild can hold the pipe open.
+fn wait_readable(stdout: &ChildStdout, deadline: Instant) -> Option<()> {
+    let mut poll = libc::pollfd {
+        fd: stdout.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        // Rounded up, so that the last millisecond is not a busy loop.
+        let millis = libc::c_int::try_from(left.as_millis() + 1).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `poll` is one valid pollfd.
+        match unsafe { libc::poll(&mut poll, 1, millis) } {
+            0 => {}
+            -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            -1 => return None,
+            _ => return Some(()),
+        }
+    }
+}
+
+/// Keeps the login process's environment, input and open files from a command.
+fn isolate(command: &mut Command) {
+    command
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        // Its own group, so that a timeout also kills whatever it started.
+        .process_group(0);
+    // SAFETY: the closure only makes system calls and does not allocate.
+    unsafe { command.pre_exec(close_inherited_on_exec) };
+}
+
+fn kill_and_reap(child: &mut Child) {
     // SAFETY: kill takes no pointers. The child leads a group with its own pid.
     unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-    let _ = wait_until(&mut child, Instant::now() + REAP_TIMEOUT);
-    result
+    let _ = wait_until(child, Instant::now() + REAP_TIMEOUT);
 }
 
 /// The exit status, or `None` if the child is still running at `deadline`.
@@ -143,5 +235,15 @@ mod tests {
             assert_eq!(libc::fcntl(fd, libc::F_GETFD), libc::FD_CLOEXEC);
             libc::close(fd);
         }
+    }
+
+    #[test]
+    fn capture_does_not_wait_for_a_grandchild() {
+        // The shell exits 0 at once, but its child keeps the pipe open.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf s3cret; sleep 10 &"]);
+        let started = Instant::now();
+        assert!(capture(&mut command, Duration::from_millis(200)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

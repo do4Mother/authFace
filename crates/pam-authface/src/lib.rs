@@ -5,10 +5,15 @@
 //! A typed password always gets `PAM_IGNORE`, which leaves the password check to
 //! decide. So does a scan without a verdict, unless the account is known to have
 //! a password: the empty one cannot succeed then, so it is rejected here.
+//!
+//! A match leaves later modules such as pam_kwallet5 without a password. If the
+//! user has stored theirs, it is decrypted and handed to them through libpam.
+//! Failing to do so never fails the login.
 
 pub mod decide;
 pub mod helper;
 mod shadow;
+mod stored;
 
 use decide::{HelperResult, Options, Outcome};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -39,6 +44,7 @@ extern "C" {
     fn pam_get_user(pamh: *mut PamHandle, user: *mut *const c_char, prompt: *const c_char)
         -> c_int;
     fn pam_get_item(pamh: *const PamHandle, item: c_int, value: *mut *const c_void) -> c_int;
+    fn pam_set_item(pamh: *mut PamHandle, item: c_int, value: *const c_void) -> c_int;
     fn pam_syslog(pamh: *const PamHandle, priority: c_int, format: *const c_char, ...);
 }
 
@@ -109,9 +115,31 @@ unsafe fn authenticate(pamh: *mut PamHandle, argc: c_int, argv: *const *const c_
     let result = helper::run(&opts, user, rhost);
     log_result(pamh, result, &opts, user);
     match decide::outcome(result, || shadow::has_password(account)) {
-        Outcome::Success => PAM_SUCCESS,
+        Outcome::Success => {
+            if let Err(reason) = hand_over_password(pamh, &opts, user) {
+                let message = format!("stored password for user {user} not used: {reason}");
+                log(pamh, libc::LOG_WARNING, message);
+            }
+            PAM_SUCCESS
+        }
         Outcome::AuthErr => PAM_AUTH_ERR,
         Outcome::Ignore => PAM_IGNORE,
+    }
+}
+
+/// Puts the stored password, if there is one, where a typed one would be.
+unsafe fn hand_over_password(
+    pamh: *mut PamHandle,
+    opts: &Options,
+    user: &str,
+) -> Result<(), &'static str> {
+    let Some(password) = stored::password(opts, user)? else {
+        return Ok(());
+    };
+    // libpam keeps a copy of its own, which it also wipes.
+    match pam_set_item(pamh, PAM_AUTHTOK, password.as_c_str().as_ptr().cast()) {
+        PAM_SUCCESS => Ok(()),
+        _ => Err("libpam did not accept it"),
     }
 }
 
@@ -137,6 +165,10 @@ unsafe fn log_result(pamh: *const PamHandle, result: HelperResult, opts: &Option
             format!("no face verdict for user {user}: {helper} could not be run or crashed"),
         ),
     };
+    log(pamh, priority, message);
+}
+
+unsafe fn log(pamh: *const PamHandle, priority: c_int, message: String) {
     if let Ok(message) = CString::new(message) {
         pam_syslog(pamh, priority, c"%s".as_ptr(), message.as_ptr());
     }

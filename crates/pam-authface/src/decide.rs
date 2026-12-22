@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const DEFAULT_HELPER: &str = "/usr/local/bin/face-auth";
+const DEFAULT_DECRYPTOR: &str = "/usr/bin/systemd-creds";
+const DEFAULT_PASSWORD_DIR: &str = "/var/lib/face-auth";
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 
 /// How a helper run ended.
@@ -27,16 +29,27 @@ pub enum Outcome {
 pub struct Options {
     pub helper: PathBuf,
     pub timeout: Duration,
+    /// `systemd-creds`, which decrypts the stored password.
+    pub decryptor: PathBuf,
+    /// Holds `<user>/password.cred`.
+    pub password_dir: PathBuf,
 }
 
-/// Reads `helper=<absolute path>` and `timeout=<seconds>` (clamped to 1..=60).
+/// Reads `helper=`, `decryptor=` and `password_dir=`, which take an absolute
+/// path, and `timeout=<seconds>` (clamped to 1..=60).
 /// Anything unusable keeps its default, so a typo cannot disable the module.
 pub fn parse_args<'a>(args: impl Iterator<Item = &'a str>) -> Options {
     let mut helper = PathBuf::from(DEFAULT_HELPER);
+    let mut decryptor = PathBuf::from(DEFAULT_DECRYPTOR);
+    let mut password_dir = PathBuf::from(DEFAULT_PASSWORD_DIR);
     let mut secs = DEFAULT_TIMEOUT_SECS;
     for arg in args {
         match arg.split_once('=') {
             Some(("helper", path)) if path.starts_with('/') => helper = PathBuf::from(path),
+            Some(("decryptor", path)) if path.starts_with('/') => decryptor = PathBuf::from(path),
+            Some(("password_dir", path)) if path.starts_with('/') => {
+                password_dir = PathBuf::from(path)
+            }
             Some(("timeout", value)) => {
                 if let Ok(value) = value.parse::<u64>() {
                     secs = value.clamp(1, 60);
@@ -48,6 +61,8 @@ pub fn parse_args<'a>(args: impl Iterator<Item = &'a str>) -> Options {
     Options {
         helper,
         timeout: Duration::from_secs(secs),
+        decryptor,
+        password_dir,
     }
 }
 
@@ -118,6 +133,18 @@ mod tests {
         assert_eq!(
             parse(&["helper=/opt/scan", "unknown", "timeout=20"]),
             ("/opt/scan".to_owned(), 20)
+        );
+
+        let stored = |args: &[&str]| {
+            let opts = parse_args(args.iter().copied());
+            [opts.decryptor, opts.password_dir].map(|path| path.to_str().unwrap().to_owned())
+        };
+        let default = ["/usr/bin/systemd-creds", "/var/lib/face-auth"];
+        assert_eq!(stored(&[]), default);
+        assert_eq!(stored(&["decryptor=relative", "password_dir="]), default);
+        assert_eq!(
+            stored(&["decryptor=/opt/decrypt", "password_dir=/opt/store"]),
+            ["/opt/decrypt", "/opt/store"]
         );
     }
 }
