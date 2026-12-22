@@ -4,6 +4,9 @@
 //! see `serve.rs`. That exit code carries no verdict. It is 0 after any answer,
 //! including "no match", and the answer itself goes over the socket.
 //!
+//! With `--ask` it is the lock screen's side of that socket: see `ask.rs`. It
+//! exits as in PAM mode, but takes no user or socket from its environment.
+//!
 //! In PAM mode, exit 0 authenticates the user. Exit 1 means a completed scan did
 //! not match; exit 2 means a setup error or a declined session, so no verdict on
 //! the face was reached. `pam_exec` treats both as failure and falls through to
@@ -11,6 +14,7 @@
 //! process reads from its environment is attacker-influenced except `PAM_USER`,
 //! which `pam_exec` sets from the PAM handle itself.
 
+mod ask;
 mod protocol;
 mod serve;
 
@@ -170,10 +174,12 @@ fn main() {
             [flag, name] if flag == "--verify" => run_verify(name),
             // The camera is closed by the time this returns.
             [flag] if flag == "--serve" => std::process::exit(serve::run()),
+            [flag] if flag == "--ask" => std::process::exit(ask::run()),
             _ => {
                 eprintln!("usage: face-auth            (PAM mode, reads PAM_USER)");
                 eprintln!("       face-auth --verify USER  (test a stored face, requires root)");
                 eprintln!("       face-auth --serve        (lock screen service, started by systemd)");
+                eprintln!("       face-auth --ask          (lock screen client, started by PAM)");
                 std::process::exit(2);
             }
         }

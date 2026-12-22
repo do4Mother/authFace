@@ -4,7 +4,6 @@
 //! open while it waits, because shutting one down counts as leaving.
 
 /// Where systemd listens on behalf of `face-auth --serve`.
-#[allow(dead_code)] // for the client side
 pub const SOCKET: &str = "/run/face-auth.sock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +23,6 @@ impl Verdict {
         }
     }
 
-    #[allow(dead_code)] // for the client side
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             b'Y' => Some(Self::Match),
