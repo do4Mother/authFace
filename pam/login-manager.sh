@@ -51,6 +51,17 @@ usage() {
     die 1 "Usage: login-manager.sh install|remove <service> [--root DIR]"
 }
 
+# What goes between the markers, both to write it and to recognise it.
+block_body() {
+    cat <<'BLOCK'
+auth        requisite   pam_nologin.so
+auth        requisite   pam_shells.so
+auth        requisite   pam_faillock.so preauth
+auth        [success=1 auth_err=die default=ignore] /usr/local/lib/security/pam_authface.so
+auth        substack    system-login
+BLOCK
+}
+
 # line_numbers <regex> <file>
 line_numbers() {
     awk -v re="$1" '$0 ~ re { print NR }' "$2"
@@ -75,7 +86,9 @@ replace_file() {
     else
         chmod 0644 "$NEW_FILE"
     fi
-    mv -f "$NEW_FILE" "$2"
+    # On disk before the rename, or a power loss could leave an empty file.
+    sync "$NEW_FILE"
+    mv -fT "$NEW_FILE" "$2"
     NEW_FILE=""
 }
 
@@ -101,6 +114,12 @@ strip_block() {
 
     last="$(sed -n "${ends}p" "$1")"
     [ "$last" = "$END_MARK" ] || unsupported "the authface-end marker has been altered"
+
+    # Anything else between the markers would be thrown away with the block.
+    sed -n "$((begins + 1)),$((ends - 1))p" "$1" >"$WORK_DIR/found"
+    block_body >"$WORK_DIR/expected"
+    cmp -s "$WORK_DIR/found" "$WORK_DIR/expected" \
+        || unsupported "the authFace block was edited (move your own lines outside the markers and run this again)"
 
     {
         head -n "$((begins - 1))" "$1"
@@ -151,13 +170,7 @@ insert_block() {
 
     {
         printf '%s%s)\n' "$BEGIN_PREFIX" "$line"
-        cat <<'BLOCK'
-auth        requisite   pam_nologin.so
-auth        requisite   pam_shells.so
-auth        requisite   pam_faillock.so preauth
-auth        [success=1 auth_err=die default=ignore] /usr/local/lib/security/pam_authface.so
-auth        substack    system-login
-BLOCK
+        block_body
         printf '%s' "$END_MARK"
         if [ "$(head -n "$matches" "$1" | tail -c1 | wc -l)" -eq 1 ]; then
             echo

@@ -388,6 +388,60 @@ write_failure() {
     check "unchanged" cmp "$ETC" <(plasma_fixture)
 }
 
+# edited_block <action> <sed-script> — install, edit inside the block, then
+# <action> must leave both the PAM file and the backup exactly as they were
+edited_block() {
+    plasma_fixture >"$ETC"
+    run install plasmalogin
+    sed -i "$2" "$ETC"
+    cp "$ETC" "$REF"
+    cp "$BAK" "$REF.bak"
+    run "$1" plasmalogin
+    status_is 4
+    says "block was edited"
+    says "outside the markers"
+    same "PAM file unchanged" "$REF" "$ETC"
+    same "backup unchanged" "$REF.bak" "$BAK"
+}
+
+ADD_LINE='/pam_faillock/a auth        required    pam_admin2fa.so'
+DROP_LINE='/pam_faillock/d'
+
+line_added_install() { edited_block install "$ADD_LINE"; }
+line_added_remove() { edited_block remove "$ADD_LINE"; }
+line_dropped_install() { edited_block install "$DROP_LINE"; }
+line_dropped_remove() { edited_block remove "$DROP_LINE"; }
+# Swaps the end marker with the line below it, which lands inside the block.
+MOVE_END='/^# authface-end$/{N;s/^\(.*\)\n\(.*\)$/\2\n\1/}'
+end_moved_install() { edited_block install "$MOVE_END"; }
+end_moved_remove() { edited_block remove "$MOVE_END"; }
+
+# The backup's rename succeeds; only the PAM file's own rename fails.
+pam_rename_failure() {
+    plasma_fixture >"$ETC"
+    mkdir "$ROOT/bin"
+    cat >"$ROOT/bin/mv" <<STUB
+#!/bin/sh
+for last; do :; done
+[ "\$last" = "$ETC" ] && exit 3
+exec $(command -v mv) "\$@"
+STUB
+    chmod +x "$ROOT/bin/mv"
+    PATH="$ROOT/bin:$PATH" run install plasmalogin
+    status_is 1
+    check "unchanged" cmp "$ETC" <(plasma_fixture)
+    check "the backup was written first" cmp "$BAK" <(plasma_fixture)
+}
+
+backup_is_directory() {
+    plasma_fixture >"$ETC"
+    mkdir "$BAK"
+    run install plasmalogin
+    status_is 1
+    check "unchanged" cmp "$ETC" <(plasma_fixture)
+    check "nothing moved into the directory" test -z "$(ls -A "$BAK")"
+}
+
 unwritable_directory() {
     plasma_fixture >"$ETC"
     chmod 0555 "$ROOT/etc/pam.d"
@@ -428,6 +482,14 @@ it "symlinked /etc file exits 4" symlinked_etc
 it "neither file exists exits 3" neither_file
 it "bad arguments exit 1" bad_arguments
 it "failed rename exits 1 and keeps the file" write_failure
+it "line added inside the block: install exits 4" line_added_install
+it "line added inside the block: remove exits 4" line_added_remove
+it "line removed from the block: install exits 4" line_dropped_install
+it "line removed from the block: remove exits 4" line_dropped_remove
+it "end marker moved down: install exits 4" end_moved_install
+it "end marker moved down: remove exits 4" end_moved_remove
+it "failed rename of the PAM file alone keeps the file" pam_rename_failure
+it "directory at the backup path exits 1" backup_is_directory
 if [ "$(id -u)" -ne 0 ]; then
     it "unwritable directory exits 1 and keeps the file" unwritable_directory
 fi
