@@ -127,7 +127,7 @@ snapshot() {
 greeter() { { printf '\177ELF\0'; printf '%s' "$1" | sed 's/./&\x00/g'; printf 'end'; } >"$2"; }
 
 supported() {
-    greeter "xkde-fingerprintkde-smartcard" "$GREETER"
+    greeter "xkde-fingerprintkde-smartcardkscreenlocker_worker" "$GREETER"
     printf '#%%PAM-1.0\nauth include system-local-login\n' >/usr/lib/pam.d/kde
     # KDE ships this one whether or not there is fingerprint software.
     printf '#%%PAM-1.0\n-auth required pam_fprintd.so\n' >"$VENDOR_FILE"
@@ -224,9 +224,15 @@ skipped() {
 # Without a KDE lock screen there is nothing to tell the user.
 case_skips_without_greeter() { rm "$GREETER"; skipped; silent; }
 case_skips_greeter_without_fingerprint_slot() {
-    greeter "kde-facekde-smartcard" "$GREETER"
+    greeter "kde-facekde-smartcardkscreenlocker_worker" "$GREETER"
     skipped
-    said "KDE lock screen.*does not support"
+    said "KDE lock screen.*Plasma 6\.8"
+}
+# Plasma before 6.8, where a typed password could wait for a scan.
+case_skips_greeter_without_worker() {
+    greeter "kde-fingerprintkde-smartcard" "$GREETER"
+    skipped
+    said "KDE lock screen.*Plasma 6\.8"
 }
 case_skips_without_kde_pam_file() { rm /usr/lib/pam.d/kde; skipped; said "PAM file"; }
 case_skips_without_systemctl() { rm "$BOX/bin/systemctl"; skipped; said "systemd is not running"; }
@@ -263,7 +269,7 @@ case_kde_pam_file_in_etc() {
 case_greeter_in_multiarch_libexec() {
     rm "$GREETER"
     mkdir -p /usr/lib/x86_64-linux-gnu/libexec
-    greeter "kde-fingerprint" /usr/lib/x86_64-linux-gnu/libexec/kscreenlocker_greet
+    greeter "kde-fingerprintkscreenlocker_worker" /usr/lib/x86_64-linux-gnu/libexec/kscreenlocker_greet
     run install
     expect_status 0
 }
@@ -271,7 +277,7 @@ case_greeter_in_multiarch_libexec() {
 case_greeter_in_libexec() {
     [ -d /usr/libexec ] || { echo "SKIP: there is no /usr/libexec here"; return 0; }
     rm "$GREETER"
-    greeter "kde-fingerprint" /usr/libexec/kscreenlocker_greet
+    greeter "kde-fingerprintkscreenlocker_worker" /usr/libexec/kscreenlocker_greet
     run install
     expect_status 0
 }

@@ -111,9 +111,9 @@ The GUI is optional and deployed separately (no GTK dependencies bundled with th
 - Only to open KWallet after a face login: a TPM 2 chip that is turned on,
   `systemd-creds` (part of systemd) and `pam_kwallet5` in the login manager's
   PAM file
-- For the KDE lock screen: systemd, and a Plasma version whose lock screen can
-  unlock with a fingerprint, because the face scan takes that place. Not supported
-  where fingerprint software (`fprintd`) is installed or SELinux is on
+- For the KDE lock screen: Plasma 6.8 or later, and systemd. In older versions a
+  typed password could have to wait for a scan. Not supported where fingerprint
+  software (`fprintd`) is installed or SELinux is on
 - SELinux (Fedora/Bluefin/Silverblue) — deploy script installs policy automatically
 - `policycoreutils` for SELinux policy compilation (installed by default on Fedora)
 - For the GUI: GTK4 + libadwaita runtime libraries (system-installed, not bundled)
@@ -318,7 +318,7 @@ narrowing overlay:
 |-----|--------------------|
 | `threshold`, `detector_threshold` | Honoured only if **>= the system value**. A lower number is ignored. |
 | `device` | Honoured only if the path is a real IR capture device on this machine (IR-looking sysfs name, opens as GREY). |
-| `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. Login managers and the KDE lock screen need `scan_duration_ms` of 10000 or less. |
+| `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. Login managers and the KDE lock screen need `scan_duration_ms` of 10000 or less, and the lock screen at least 2000. |
 | `model_path`, `detector_model_path`, `embeddings_dir` | **Ignored** — system policy only. |
 
 This is what stops code running as you — which does not know your password —
@@ -579,6 +579,10 @@ Ignore the wording: it is your face that is scanned.
 
 A failed scan never counts as a wrong password.
 
+After a lockout, or if the `face-auth` program is missing, KDE stops trying your face
+until the next time the screen locks. Your password still works, once a lockout is
+over.
+
 **Not yet tested on a real lock screen.** The table describes the design. The
 programs and the installer are covered by automated tests only.
 
@@ -628,8 +632,9 @@ session at this computer.
 - **That check is by user, not by connection.** While you are logged in at the
   computer, your own account over SSH can start a scan and learn whether your face
   matched. It cannot unlock anything that way.
-- **Keep `scan_duration_ms` at 10000 or less.** systemd ends each scan after 15
-  seconds, so a longer one can be cut off without a result.
+- **Keep `scan_duration_ms` between 2000 and 10000.** With shorter scans KDE stops
+  trying your face after a few misses, until the next lock. systemd ends each scan
+  after 15 seconds, so a longer one can be cut off without a result.
 - KDE also has a method called Face. authFace does not use it: it is off by default,
   and it replaces the password box instead of running beside it.
 - If `/etc/pam.d/kde-fingerprint` already exists and authFace did not create it,

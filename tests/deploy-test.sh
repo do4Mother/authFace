@@ -256,7 +256,7 @@ UNITS=/etc/systemd/system
 
 # A KDE lock screen with a fingerprint slot, and KDE's own file for it. Qt keeps the text as UTF-16.
 with_kde_lock_screen() {
-    printf 'kde-fingerprint' | sed 's/./&\x00/g' >/usr/lib/kscreenlocker_greet
+    printf 'kde-fingerprint kscreenlocker_worker' | sed 's/./&\x00/g' >/usr/lib/kscreenlocker_greet
     simple_fixture >/usr/lib/pam.d/kde
     printf '#%%PAM-1.0\n-auth required pam_fprintd.so\n' >/usr/lib/pam.d/kde-fingerprint
 }

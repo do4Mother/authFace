@@ -58,19 +58,25 @@ replace_file() {
     NEW_FILE=""
 }
 
-# Exits unless the lock screen has a fingerprint method.
+# has_text <greeter> <text> — Qt stores it as UTF-16, so drop the zero bytes. Not
+# grep -q: it stops reading early, and pipefail would report that as a failure.
+has_text() { [ "$(tr -d '\0' <"$1" | grep -acF "$2")" != 0 ]; }
+
+# Exits unless the lock screen has a fingerprint method that runs in a process of
+# its own, as it does since Plasma 6.8. Older versions run it in a thread, and a
+# typed password could have to wait for a scan.
 require_greeter() {
     local greeter found=""
     for greeter in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
                    /usr/lib/*/libexec/kscreenlocker_greet; do
         [ -f "$greeter" ] || continue
         found=1
-        # Qt stores the name as UTF-16, so drop the zero bytes. Not grep -q: it
-        # stops reading early, and pipefail would report that as a failure.
-        [ "$(tr -d '\0' <"$greeter" | grep -acF kde-fingerprint)" = 0 ] || return 0
+        if has_text "$greeter" kde-fingerprint && has_text "$greeter" kscreenlocker_worker; then
+            return 0
+        fi
     done
     [ -n "$found" ] || { WANTED_STATUS=3; exit 3; }
-    die 3 "This version of the KDE lock screen does not support face unlock, skipping."
+    die 3 "Face unlock for the KDE lock screen needs Plasma 6.8 or later, skipping."
 }
 
 # Prints the first sign of fprintd, if any. KDE's PAM file names pam_fprintd.so
