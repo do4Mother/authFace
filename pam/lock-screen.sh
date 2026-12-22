@@ -8,10 +8,12 @@
 #   1  failed
 #   3  nothing to do: not supported here, or not installed. Says why, unless
 #      there is no KDE lock screen at all
-#   4  a kde-face file that authFace did not create was left alone
+#   4  the fingerprint method is in use by something else, which was left alone
 #
-# KDE's own `kde` file, which checks the password, is never touched. The PAM file
-# is there only while the socket is: it goes in last and is removed first.
+# KDE runs only its fingerprint method beside the password, so the face scan takes
+# that place. Our file in /etc/pam.d overrides KDE's in /usr/lib/pam.d, which is
+# never touched, and neither is `kde`, which checks the password. Our file is
+# there only while the socket is: it goes in last and is removed first.
 set -euo pipefail
 export LC_ALL=C
 
@@ -19,8 +21,7 @@ SOURCE="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
 UNIT_DIR="/etc/systemd/system"
 SOCKET="face-auth.socket"
 SERVICE="face-auth@.service"
-PAM_FILE="/etc/pam.d/kde-face"
-VENDOR_FILE="/usr/lib/pam.d/kde-face"
+PAM_FILE="/etc/pam.d/kde-fingerprint"
 
 NEW_FILE=""
 WANTED_STATUS=0
@@ -57,7 +58,7 @@ replace_file() {
     NEW_FILE=""
 }
 
-# Exits unless the lock screen looks for a kde-face service.
+# Exits unless the lock screen has a fingerprint method.
 require_greeter() {
     local greeter found=""
     for greeter in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
@@ -66,10 +67,25 @@ require_greeter() {
         found=1
         # Qt stores the name as UTF-16, so drop the zero bytes. Not grep -q: it
         # stops reading early, and pipefail would report that as a failure.
-        [ "$(tr -d '\0' <"$greeter" | grep -acF kde-face)" = 0 ] || return 0
+        [ "$(tr -d '\0' <"$greeter" | grep -acF kde-fingerprint)" = 0 ] || return 0
     done
     [ -n "$found" ] || { WANTED_STATUS=3; exit 3; }
     die 3 "This version of the KDE lock screen does not support face unlock, skipping."
+}
+
+# Prints the first sign of fprintd, if any. KDE's PAM file names pam_fprintd.so
+# even where it is not installed, so it does not count.
+fingerprint_software() {
+    local file
+    for file in /usr/lib/security/pam_fprintd.so /usr/lib64/security/pam_fprintd.so \
+                /lib/security/pam_fprintd.so /lib64/security/pam_fprintd.so \
+                /usr/lib/*/security/pam_fprintd.so /lib/*/security/pam_fprintd.so \
+                /usr/share/dbus-1/system-services/net.reactivated.Fprint.service; do
+        if exists "$file"; then
+            echo "$file"
+            return
+        fi
+    done
 }
 
 selinux_on() {
@@ -97,7 +113,7 @@ start_socket() {
 }
 
 install_lock_screen() {
-    local changed=""
+    local changed="" found
     require_greeter
     [ -f /etc/pam.d/kde ] || [ -f /usr/lib/pam.d/kde ] \
         || die 3 "The KDE lock screen has no PAM file, skipping."
@@ -107,10 +123,14 @@ install_lock_screen() {
         die 3 "SELinux is on, which is not supported for the KDE lock screen, skipping."
     fi
 
-    if exists "$PAM_FILE"; then
-        is_ours "$PAM_FILE" || die 4 "Warning: $PAM_FILE was not created by authFace; leaving it alone."
-    elif exists "$VENDOR_FILE"; then
-        die 4 "Warning: $VENDOR_FILE was not created by authFace; leaving it alone."
+    if exists "$PAM_FILE" && ! is_ours "$PAM_FILE"; then
+        die 4 "$PAM_FILE was not created by authFace, so it was left alone."
+    fi
+    found="$(fingerprint_software)"
+    if [ -n "$found" ] && exists "$PAM_FILE"; then
+        die 4 "fingerprint software is installed ($found), but face unlock from an earlier install still takes its place, and was left as it is. Run 'sudo rm $PAM_FILE' to unlock with your fingerprint instead."
+    elif [ -n "$found" ]; then
+        die 4 "fingerprint software is installed ($found), and the lock screen can use only one of the two. To use your face, uninstall that software first."
     fi
 
     if exists "$UNIT_DIR/$SOCKET" && ! cmp -s "$SOURCE/systemd/$SOCKET" "$UNIT_DIR/$SOCKET"; then
@@ -123,7 +143,7 @@ install_lock_screen() {
         remove_units || true
         die 1 "$SOCKET could not be started."
     fi
-    replace_file "$SOURCE/pam/kde-face" "$PAM_FILE"
+    replace_file "$SOURCE/pam/kde-fingerprint" "$PAM_FILE"
     echo "Created $PAM_FILE"
 }
 
@@ -143,7 +163,7 @@ remove_lock_screen() {
         found=1
     fi
 
-    [ -z "$foreign" ] || die 4 "Note: $PAM_FILE was not created by authFace; leaving it alone."
+    [ -z "$foreign" ] || die 4 "Note: $PAM_FILE was not created by authFace, so it was left alone."
     [ -n "$found" ] || die 3 "Face unlock for the KDE lock screen is not installed."
 }
 

@@ -69,12 +69,15 @@ Three issues combined into a local privilege escalation on a deployed system.
   file, refusing layouts it does not recognise. `deploy.sh` and `uninstall.sh`
   handle both.
 - **Face unlock for the KDE lock screen.** Wake the screen and look at the camera;
-  a typed password works as before. KDE's `kde-face` PAM service asks a small root
-  service, which systemd starts for each scan. `deploy.sh` sets it up where the
-  lock screen supports it and leaves a `kde-face` file it did not create alone.
-  The screen can unlock again right after you lock it while you are still in front
-  of the camera. `sudo rm /etc/pam.d/kde-face` turns it off. Not yet tested on a
-  real lock screen.
+  a typed password works as before. The scan takes the place of KDE's fingerprint
+  method, the only one KDE runs beside the password. So KDE's hint asks for a
+  fingerprint, and a fingerprint reader cannot unlock the screen at the same time.
+  `deploy.sh` does not set it up where fingerprint software is installed, and leaves
+  an `/etc/pam.d/kde-fingerprint` it did not create alone. A small root service,
+  which systemd starts for each scan, does the scanning. The screen can unlock again
+  right after you lock it while you are still in front of the camera.
+  `sudo rm /etc/pam.d/kde-fingerprint` turns it off. Not yet tested on a real lock
+  screen.
 - **KWallet can open after a face login**, if you choose to. `sudo face-wallet
   store` stores your login password, encrypted with the computer's TPM 2, and the
   login module passes it on after a face match. Root can recover that password.

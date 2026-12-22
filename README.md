@@ -111,8 +111,9 @@ The GUI is optional and deployed separately (no GTK dependencies bundled with th
 - Only to open KWallet after a face login: a TPM 2 chip that is turned on,
   `systemd-creds` (part of systemd) and `pam_kwallet5` in the login manager's
   PAM file
-- For the KDE lock screen: systemd, and a Plasma version whose lock screen looks
-  for a `kde-face` PAM service. Not supported where SELinux is on
+- For the KDE lock screen: systemd, and a Plasma version whose lock screen can
+  unlock with a fingerprint, because the face scan takes that place. Not supported
+  where fingerprint software (`fprintd`) is installed or SELinux is on
 - SELinux (Fedora/Bluefin/Silverblue) — deploy script installs policy automatically
 - `policycoreutils` for SELinux policy compilation (installed by default on Fedora)
 - For the GUI: GTK4 + libadwaita runtime libraries (system-installed, not bundled)
@@ -240,7 +241,7 @@ sudo ./deploy.sh
 | Config | Installs default config | `/etc/face-auth.toml` |
 | PAM | Patches PAM service files | Adds `sufficient` `pam_exec.so quiet` to `sudo`, `gdm-password`, `swaylock` |
 | Login managers | Installs the PAM module and its PAM block | `/usr/local/lib/security/pam_authface.so`; `plasmalogin` and `sddm`, whichever is installed |
-| KDE lock screen | Installs a systemd socket, then the PAM file | `face-auth.socket` and `face-auth@.service` in `/etc/systemd/system`; `/etc/pam.d/kde-face`. Skipped where it is not supported |
+| KDE lock screen | Installs a systemd socket, then the PAM file | `face-auth.socket` and `face-auth@.service` in `/etc/systemd/system`; `/etc/pam.d/kde-fingerprint`. Skipped where it is not supported or fingerprint software is installed |
 | SELinux | Compiles and loads policy | Allows `xdm_t` to mmap camera for lock-screen auth |
 | Storage | Creates embeddings directory | `/var/lib/face-auth/<user>/`, root-owned, directories `0700`, files `0600`. Existing templates and stored passwords are kept |
 
@@ -285,7 +286,8 @@ exits with an error. `--gui` leaves them alone.
 
 Face unlock for the KDE lock screen goes next: the PAM file first, then the
 systemd units. If that fails, the rest is still uninstalled and the script exits
-with an error. A `kde-face` file that authFace did not create stays.
+with an error. KDE's own fingerprint method applies again. An
+`/etc/pam.d/kde-fingerprint` that authFace did not create stays.
 
 Then the login manager blocks are removed. If one cannot be removed, or another
 file in `/etc/pam.d` still refers to `pam_authface.so`, the module is kept, the
@@ -316,7 +318,7 @@ narrowing overlay:
 |-----|--------------------|
 | `threshold`, `detector_threshold` | Honoured only if **>= the system value**. A lower number is ignored. |
 | `device` | Honoured only if the path is a real IR capture device on this machine (IR-looking sysfs name, opens as GREY). |
-| `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. Login managers need `scan_duration_ms` of 10000 or less. |
+| `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. Login managers and the KDE lock screen need `scan_duration_ms` of 10000 or less. |
 | `model_path`, `detector_model_path`, `embeddings_dir` | **Ignored** — system policy only. |
 
 This is what stops code running as you — which does not know your password —
@@ -556,8 +558,14 @@ sudo face-wallet remove
 
 ### KDE lock screen
 
-`deploy.sh` sets this up if the KDE lock screen supports it. Wake the screen and
-look at the camera. You do not have to press Enter.
+`deploy.sh` sets this up if the KDE lock screen supports it and no fingerprint
+software is installed. Wake the screen and look at the camera. You do not have to
+press Enter.
+
+**The lock screen will talk about your fingerprint.** The face scan takes the place
+of KDE's fingerprint method, because that is the only one KDE runs beside the
+password box. Under the box KDE shows "(or scan your fingerprint on the reader)".
+Ignore the wording: it is your face that is scanned.
 
 | On the lock screen | Result |
 |---|---|
@@ -566,7 +574,7 @@ look at the camera. You do not have to press Enter.
 | No match | KDE starts another scan while the password box is showing |
 | Password typed at any time | Works as before; a running scan does not delay it |
 | Password box fades out, or the screen is unlocked by password | The scan stops and the camera and its infrared light go off |
-| No enrolled face, no camera, or an authFace error | Password only, no message on the lock screen, reason in the journal |
+| No enrolled face, no camera, or an authFace error | Password only, no error on the lock screen, reason in the journal |
 | Account locked after too many wrong passwords | The face is refused too, as KDE does for fingerprints |
 
 A failed scan never counts as a wrong password.
@@ -581,13 +589,25 @@ programs and the installer are covered by automated tests only.
 - **Someone who fools the camera gets in**, as with `sudo` and login. There is no
   liveness detection: see [Known limitations](#known-limitations).
 
+**A fingerprint reader cannot unlock the screen at the same time.** If fingerprint
+software (`fprintd`) is installed, `deploy.sh` does not set up face unlock here, and
+says so. If you add a reader and its software later, face unlock keeps the place and
+the reader does not work on the lock screen. Running `sudo ./deploy.sh` then prints a
+warning and changes nothing there. Choose one:
+
+- **Fingerprint:** turn face unlock off, as described next.
+- **Face:** uninstall the fingerprint software. Until you do, `deploy.sh` cannot
+  update the PAM file and the systemd units, but unlocking with your face goes on
+  working.
+
 **To turn it off**, delete the PAM file. This works at once:
 
 ```bash
-sudo rm /etc/pam.d/kde-face
+sudo rm /etc/pam.d/kde-fingerprint
 ```
 
-Running `sudo ./deploy.sh` turns it on again. To remove the systemd units too, run
+KDE's own file in `/usr/lib/pam.d` then applies again. Running `sudo ./deploy.sh`
+turns face unlock on again, unless fingerprint software is installed. To remove the systemd units too, run
 `sudo pam/lock-screen.sh remove` from the repository.
 
 **If it does not work**, look at the log of the scans, and check that the socket
@@ -599,15 +619,23 @@ systemctl status face-auth.socket
 ```
 
 **How it works.** The lock screen runs as you, but only root can read face data.
-So KDE's `kde-face` PAM service runs `face-auth --ask`, which connects to
+So `/etc/pam.d/kde-fingerprint` runs `face-auth --ask`, which connects to
 `/run/face-auth.sock`. For each connection systemd starts `face-auth --serve` as
 root, in a sandbox, and it exits after one scan. It takes the account from the
-kernel, not from the request, and refuses anyone who does not own the active
-session at this computer, such as someone connected over SSH.
+kernel, not from the request, and refuses any user who does not own the active
+session at this computer.
 
-- If `/etc/pam.d/kde-face` or `/usr/lib/pam.d/kde-face` already exists and
-  authFace did not create it, `deploy.sh` leaves it alone and prints a warning.
-- Do not edit `/etc/pam.d/kde-face`: `deploy.sh` replaces it. If you want your own
+- **That check is by user, not by connection.** While you are logged in at the
+  computer, your own account over SSH can start a scan and learn whether your face
+  matched. It cannot unlock anything that way.
+- **Keep `scan_duration_ms` at 10000 or less.** systemd ends each scan after 15
+  seconds, so a longer one can be cut off without a result.
+- KDE also has a method called Face. authFace does not use it: it is off by default,
+  and it replaces the password box instead of running beside it.
+- If `/etc/pam.d/kde-fingerprint` already exists and authFace did not create it,
+  `deploy.sh` leaves it alone and prints a warning. KDE's own file in
+  `/usr/lib/pam.d` is normal and is never changed.
+- Do not edit `/etc/pam.d/kde-fingerprint`: `deploy.sh` replaces it. If you want your own
   version, delete the `# authface-created` line, and authFace leaves the file alone.
   The uninstaller leaves it too, although it still calls the deleted `face-auth`:
   delete the file yourself after uninstalling.
@@ -889,7 +917,7 @@ authFace/
   pam/
     login-manager.sh         # Adds or removes the block for plasmalogin / sddm
     lock-screen.sh           # Adds or removes face unlock for the KDE lock screen
-    kde-face                 # PAM file for the KDE lock screen
+    kde-fingerprint          # PAM file for the KDE lock screen
     sudo, swaylock, gdm-password  # Reference pam_exec lines
   systemd/
     face-auth.socket, face-auth@.service  # Start a scan for the KDE lock screen

@@ -100,7 +100,7 @@ if [ -f "$LOCK_SCREEN" ]; then
     esac
 elif [ -e /etc/systemd/system/face-auth.socket ] \
     || [ -e /etc/systemd/system/face-auth@.service ] \
-    || grep -qs '^# authface-created: ' "$PAM_DIR/kde-face"; then
+    || grep -qs '^# authface-created: ' "$PAM_DIR/kde-fingerprint"; then
     LOCK_SCREEN_PROBLEM="$LOCK_SCREEN is missing"
 fi
 

@@ -2,14 +2,14 @@
 # Tests for deploy.sh and uninstall.sh. Both scripts use fixed paths and need
 # root, so every case runs in its own unprivileged user and mount namespace,
 # with scratch directories mounted over /etc, /run, /sys/fs, /usr/local, /usr/share,
-# /usr/lib, /usr/libexec and /var/lib. systemctl is a stub, also at its real path. Nothing
+# /usr/lib and /var/lib. systemctl is a stub, also at its real path. Nothing
 # reaches the real system, and no root is needed.
 set -euo pipefail
 
 MODULE=/usr/local/lib/security/pam_authface.so
 MUSL_DIR=target/x86_64-unknown-linux-musl/release
 HOST_SO=target/release/libpam_authface.so
-COVERED="/etc /etc/pam.d /etc/systemd/system /run /sys/fs /usr/local /usr/share /var/lib /usr/lib /usr/libexec /usr/lib/pam.d"
+COVERED="/etc /etc/pam.d /etc/systemd/system /run /sys/fs /usr/local /usr/share /var/lib /usr/lib /usr/lib/pam.d"
 
 # Sources are dated 1 January, so an artifact from the 2nd is current and a
 # source from the 3rd makes it stale.
@@ -47,7 +47,8 @@ gdm_fixture() {
 # ---- Inside the namespace ----
 
 cover() {
-    mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,libexec,run,sysfs,units,pam.d,local/bin,local/lib,varlib,vendor,home}
+    local dir backing
+    mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,run,sysfs,units,pam.d,local/bin,local/lib,varlib,vendor,home}
     mkdir -p "$BOX/local/share/face-auth"
     # Models already in place, so nothing is downloaded.
     echo stub >"$BOX/local/share/face-auth/w600k_mbf.onnx"
@@ -65,7 +66,20 @@ cover() {
     mount --bind "$BOX/vendor" /usr/lib/pam.d
     mount --bind "$BOX/run" /run
     mount --bind "$BOX/sysfs" /sys/fs
-    [ ! -d /usr/libexec ] || mount --bind "$BOX/libexec" /usr/libexec
+    # This computer's own lock screen and fingerprint software must not decide what
+    # the scripts do. Several of these can be the same directory.
+    HIDDEN=()
+    for dir in /usr/libexec /usr/lib/*/libexec /usr/lib/security /usr/lib64/security \
+               /lib/security /usr/lib/*/security /lib/*/security \
+               /usr/share/dbus-1/system-services; do
+        if [ -d "$dir" ] && ! mountpoint -q "$dir"; then
+            backing="hidden/${#HIDDEN[@]}"
+            mkdir -p "$BOX/$backing"
+            mount --bind "$BOX/$backing" "$dir"
+            HIDDEN+=("$dir:$backing")
+        fi
+    done
+    rm -f /usr/lib/kscreenlocker_greet
     if [ -e /usr/bin/systemctl ]; then
         mount --bind "$TOP/tools/systemctl" "$(readlink -f /usr/bin/systemctl)"
     fi
@@ -74,11 +88,10 @@ cover() {
 # The scripts under test must never see a real system directory. Each path has
 # to be a mount point, and a write to it has to land in the scratch directory.
 assert_covered() {
-    local pair dir backing libexec=()
-    [ ! -d /usr/libexec ] || libexec=(/usr/libexec:libexec)
+    local pair dir backing
     for pair in /etc:etc /etc/pam.d:pam.d /etc/systemd/system:units /usr/local:local /usr/share:share \
                 /var/lib:varlib /usr/lib:lib /usr/lib/pam.d:vendor /run:run /sys/fs:sysfs \
-                "${libexec[@]}"; do
+                "${HIDDEN[@]}"; do
         dir="${pair%%:*}" backing="$BOX/${pair#*:}"
         mountpoint -q "$dir" || { echo "ABORT: $dir is not covered"; exit 99; }
         touch "$dir/.authface-test"
@@ -238,13 +251,14 @@ only_faces_left() {
     done
 }
 
-KDE_FACE=/etc/pam.d/kde-face
+KDE_FINGERPRINT=/etc/pam.d/kde-fingerprint
 UNITS=/etc/systemd/system
 
-# A KDE lock screen that supports kde-face. Qt keeps the text as UTF-16.
+# A KDE lock screen with a fingerprint slot, and KDE's own file for it. Qt keeps the text as UTF-16.
 with_kde_lock_screen() {
-    printf 'k\0d\0e\0-\0f\0a\0c\0e\0' >/usr/lib/kscreenlocker_greet
+    printf 'kde-fingerprint' | sed 's/./&\x00/g' >/usr/lib/kscreenlocker_greet
     simple_fixture >/usr/lib/pam.d/kde
+    printf '#%%PAM-1.0\n-auth required pam_fprintd.so\n' >/usr/lib/pam.d/kde-fingerprint
 }
 
 expect_systemctl() {
@@ -633,15 +647,15 @@ case_lock_screen_installed_last() {
     installed
     expect_systemctl "daemon-reload pam=no binary=yes
 enable --now face-auth.socket pam=no binary=yes"
-    same "$KDE_FACE" "$REPO/pam/kde-face"
+    same "$KDE_FINGERPRINT" "$REPO/pam/kde-fingerprint"
     said "KDE lock screen"
-    said "sudo rm $KDE_FACE"
+    said "sudo rm $KDE_FINGERPRINT"
     not_said "warning: .*lock screen"
 }
 
 case_no_kde_lock_screen() {
     installed
-    absent "$KDE_FACE"
+    absent "$KDE_FINGERPRINT"
     absent "$UNITS/face-auth.socket"
     absent "$BOX/systemctl.log"
     not_said "KDE lock screen"
@@ -652,25 +666,36 @@ case_lock_screen_skip_reason() {
     mkdir /sys/fs/selinux
     echo 1 >/sys/fs/selinux/enforce
     installed
-    absent "$KDE_FACE"
+    absent "$KDE_FINGERPRINT"
     said "SELinux is on.*KDE lock screen"
     not_said "face unlock is set up"
 }
 
 case_lock_screen_foreign_file() {
     with_kde_lock_screen
-    echo "auth required pam_howdy.so" | tee "$KDE_FACE" >"$BOX/before"
+    echo "auth required pam_howdy.so" | tee "$KDE_FINGERPRINT" >"$BOX/before"
     installed
-    same "$KDE_FACE" "$BOX/before"
+    same "$KDE_FINGERPRINT" "$BOX/before"
     absent "$UNITS/face-auth.socket"
-    said_times "warning:.*KDE lock screen.*password unlock is unchanged" 2
+    said_times "warning:.*KDE lock screen.*$KDE_FINGERPRINT.*password unlock is unchanged" 2
+}
+
+# The warning gives the reason, at the end too.
+case_lock_screen_fingerprint_software() {
+    with_kde_lock_screen
+    mkdir -p /usr/lib/security
+    touch /usr/lib/security/pam_fprintd.so
+    installed
+    absent "$KDE_FINGERPRINT"
+    said_times "warning:.*KDE lock screen.*fingerprint software.*password unlock is unchanged" 2
+    not_said "face unlock is set up"
 }
 
 case_lock_screen_socket_failure() {
     with_kde_lock_screen
     touch "$BOX/fail.enable"
     installed
-    absent "$KDE_FACE"
+    absent "$KDE_FINGERPRINT"
     said "systemctl enable broke"
     said_times "warning:.*KDE lock screen.*password unlock is unchanged" 2
     not_said "face unlock is set up"
@@ -696,11 +721,11 @@ daemon-reload pam=no binary=yes"
 case_uninstall_lock_screen_foreign_file() {
     with_kde_lock_screen
     installed
-    echo "auth required pam_howdy.so" | tee "$KDE_FACE" >"$BOX/before"
+    echo "auth required pam_howdy.so" | tee "$KDE_FINGERPRINT" >"$BOX/before"
     uninstall
     expect_status 0
-    same "$KDE_FACE" "$BOX/before"
-    said "$KDE_FACE"
+    same "$KDE_FINGERPRINT" "$BOX/before"
+    said "$KDE_FINGERPRINT"
     said "uninstall complete"
     absent "$UNITS/face-auth.socket"
 }
@@ -714,7 +739,7 @@ case_uninstall_lock_screen_failure() {
     said "uninstall is not finished"
     said "KDE lock screen"
     not_said "uninstall complete|was kept"
-    absent "$KDE_FACE"
+    absent "$KDE_FINGERPRINT"
     # The rest is still removed.
     absent /usr/local/bin/face-auth
 
@@ -738,7 +763,7 @@ case_uninstall_lock_screen_helper_missing() {
 case_uninstall_helper_missing_with_only_the_service_left() {
     with_kde_lock_screen
     installed
-    rm "${REPO:?}/pam/lock-screen.sh" "$KDE_FACE" "$UNITS/face-auth.socket"
+    rm "${REPO:?}/pam/lock-screen.sh" "$KDE_FINGERPRINT" "$UNITS/face-auth.socket"
     uninstall
     expect_failure
     said "lock-screen.sh is missing"
@@ -1034,11 +1059,6 @@ if [ "${1:-}" = --inside ]; then
     fi
     cover
     assert_covered
-    # Whether there is a KDE lock screen is up to each case, not to this computer.
-    for file in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
-                /usr/lib/*/libexec/kscreenlocker_greet; do
-        [ ! -e "$file" ] || rm "$file"
-    done
     [ "$3" != probe ] || exit 0
     mkdir -p "$BOX/bin"
     cp -a "$TOP/repo" "$REPO"
@@ -1086,7 +1106,7 @@ printf '#!/bin/bash\n[ "$1" = has-tpm2 ] && [ -e "$BOX/tpm" ]\n' >"$TOP/tools/sy
 cat >"$TOP/tools/systemctl" <<'STUB'
 #!/bin/bash
 here() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
-[ "$1" = show ] || echo "$* pam=$(here /etc/pam.d/kde-face) binary=$(here /usr/local/bin/face-auth)" \
+[ "$1" = show ] || echo "$* pam=$(here /etc/pam.d/kde-fingerprint) binary=$(here /usr/local/bin/face-auth)" \
     >>"$BOX/systemctl.log"
 [ ! -e "$BOX/fail.$1" ] || { echo "systemctl $1 broke" >&2; exit 4; }
 case "$1" in
@@ -1105,6 +1125,7 @@ real_system() {
     local path
     for path in /etc/pam.d /etc/systemd/system /etc/face-auth.toml /usr/local /var/lib/face-auth \
                 /usr/libexec /usr/lib/kscreenlocker_greet /usr/lib/*/libexec \
+                /usr/lib/security /usr/lib/*/security /usr/share/dbus-1/system-services \
                 "$SOURCE/$HOST_SO" "$SOURCE/$MUSL_DIR"; do
         if [ -e "$path" ]; then
             find "$path" -printf '%p %y %m %u:%g %s %T@ %l\n' 2>/dev/null || true

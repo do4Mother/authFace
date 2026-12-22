@@ -71,17 +71,17 @@ fn replace_run(command: &mut Command, dir: &Path) {
 fn can_replace_run(test: &str) -> bool {
     let mut command = Command::new("true");
     replace_run(&mut command, &std::env::temp_dir());
-    match command.status() {
-        Ok(status) => status.success(),
-        Err(error) => {
-            // Not eprintln, which cargo hides when the test passes.
-            let _ = writeln!(
-                io::stderr(),
-                "SKIPPED {test}: cannot replace /run in a namespace: {error}"
-            );
-            false
-        }
-    }
+    let reason = match command.status() {
+        Ok(status) if status.success() => return true,
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
+    };
+    // Not eprintln, which cargo hides when the test passes.
+    let _ = writeln!(
+        io::stderr(),
+        "SKIPPED {test}: cannot replace /run in a namespace: {reason}"
+    );
+    false
 }
 
 fn accept_soon(listener: &UnixListener) -> UnixStream {

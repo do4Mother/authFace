@@ -1,5 +1,5 @@
 #%PAM-1.0
-# authface-created: face unlock for the KDE lock screen. Delete this file to turn it off.
+# authface-created: scans your face, in place of KDE's fingerprint method. Delete this file to turn it off.
 auth      required   pam_shells.so
 auth      requisite  pam_nologin.so
 auth      requisite  pam_faillock.so preauth

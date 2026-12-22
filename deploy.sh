@@ -422,12 +422,13 @@ fi
 LOCK_SCREEN_CONFIGURED=false
 status=0
 output="$(bash pam/lock-screen.sh install 2>&1)" || status=$?
-[ -z "$output" ] || echo "$output"
+# The warning for 4 includes the reason.
+[ -z "$output" ] || [ "$status" -eq 4 ] || echo "$output"
 case "$status" in
     0) LOCK_SCREEN_CONFIGURED=true ;;
     # Not supported here. The script says why if there is a KDE lock screen.
     3) ;;
-    4) warn "the KDE lock screen was not configured for face unlock: another program's kde-face PAM file is in place. Its password unlock is unchanged." ;;
+    4) warn "face unlock for the KDE lock screen was not installed or updated: $output Password unlock is unchanged." ;;
     *) warn "the KDE lock screen was not configured for face unlock: the error is shown above. Its password unlock is unchanged." ;;
 esac
 
@@ -470,8 +471,9 @@ fi
 if [ "$LOCK_SCREEN_CONFIGURED" = true ]; then
     echo "Face unlock is set up for the KDE lock screen."
     echo "  Press a key or move the mouse, and look at the camera."
+    echo "  KDE's hint says to scan your fingerprint, but it is your face that is scanned."
     echo "  Typing a password works as before. To turn it off:"
-    echo "    sudo rm /etc/pam.d/kde-face"
+    echo "    sudo rm /etc/pam.d/kde-fingerprint"
     echo ""
 fi
 if [ "${#WARNINGS[@]}" -gt 0 ]; then

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Tests for pam/lock-screen.sh. It uses fixed paths and needs root, so every
 # case runs in its own unprivileged user and mount namespace, with scratch
-# directories mounted over /etc, /run, /sys/fs, /usr/lib and /usr/libexec.
+# directories mounted over /etc, /run, /sys/fs, /usr/lib and /usr/share.
 # systemctl is a stub, also at its real path, and without /run the real systemd is
 # out of reach.
 set -euo pipefail
@@ -9,21 +9,36 @@ set -euo pipefail
 UNITS=/etc/systemd/system
 SOCKET="$UNITS/face-auth.socket"
 SERVICE="$UNITS/face-auth@.service"
-PAM_FILE=/etc/pam.d/kde-face
-VENDOR_FILE=/usr/lib/pam.d/kde-face
+PAM_FILE=/etc/pam.d/kde-fingerprint
+VENDOR_FILE=/usr/lib/pam.d/kde-fingerprint
 GREETER=/usr/lib/kscreenlocker_greet
 
 # ---- Inside the namespace ----
 
 cover() {
-    mkdir -p "$BOX"/{etc,etc.work,lib,lib.work,pam.d,units,vendor,libexec,run,sysfs,bin}
+    local dir backing
+    mkdir -p "$BOX"/{etc,etc.work,lib,lib.work,share,share.work,pam.d,units,vendor,run,sysfs,bin}
     mount -t overlay overlay -o "userxattr,lowerdir=/etc,upperdir=$BOX/etc,workdir=$BOX/etc.work" /etc
     mount -t overlay overlay -o "userxattr,lowerdir=/usr/lib,upperdir=$BOX/lib,workdir=$BOX/lib.work" /usr/lib
+    mount -t overlay overlay -o "userxattr,lowerdir=/usr/share,upperdir=$BOX/share,workdir=$BOX/share.work" /usr/share
     mkdir -p "$UNITS" /usr/lib/pam.d
     mount --bind "$BOX/pam.d" /etc/pam.d
     mount --bind "$BOX/units" "$UNITS"
     mount --bind "$BOX/vendor" /usr/lib/pam.d
-    [ ! -d /usr/libexec ] || mount --bind "$BOX/libexec" /usr/libexec
+    # This computer's own lock screen and fingerprint software must not decide what
+    # the scripts do. Several of these can be the same directory.
+    HIDDEN=()
+    for dir in /usr/libexec /usr/lib/*/libexec /usr/lib/security /usr/lib64/security \
+               /lib/security /usr/lib/*/security /lib/*/security \
+               /usr/share/dbus-1/system-services; do
+        if [ -d "$dir" ] && ! mountpoint -q "$dir"; then
+            backing="hidden/${#HIDDEN[@]}"
+            mkdir -p "$BOX/$backing"
+            mount --bind "$BOX/$backing" "$dir"
+            HIDDEN+=("$dir:$backing")
+        fi
+    done
+    rm -f /usr/lib/kscreenlocker_greet
     mount --bind "$BOX/run" /run
     # Whether SELinux is on is up to each case, not to this computer.
     mount --bind "$BOX/sysfs" /sys/fs
@@ -39,7 +54,7 @@ units=/etc/systemd/system
 wants="$units/sockets.target.wants/face-auth.socket"
 here() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
 if [ "$1" != show ]; then
-    echo "$* pam=$(here /etc/pam.d/kde-face) socket=$(here $units/face-auth.socket) service=$(here $units/face-auth@.service)" \
+    echo "$* pam=$(here /etc/pam.d/kde-fingerprint) socket=$(here $units/face-auth.socket) service=$(here $units/face-auth@.service)" \
         >>"$BOX/systemctl.log"
 fi
 [ ! -e "$BOX/fail.$1" ] || { echo "systemctl $1 broke" >&2; exit 4; }
@@ -60,10 +75,9 @@ STUB
 }
 
 assert_covered() {
-    local pair dir backing libexec=()
-    [ ! -d /usr/libexec ] || libexec=(/usr/libexec:libexec)
+    local pair dir backing
     for pair in /etc:etc /etc/pam.d:pam.d "$UNITS:units" /usr/lib:lib /usr/lib/pam.d:vendor \
-                /run:run /sys/fs:sysfs "${libexec[@]}"; do
+                /usr/share:share /run:run /sys/fs:sysfs "${HIDDEN[@]}"; do
         dir="${pair%%:*}" backing="$BOX/${pair#*:}"
         mountpoint -q "$dir" || { echo "ABORT: $dir is not covered"; exit 99; }
         touch "$dir/.authface-test"
@@ -81,6 +95,7 @@ run() {
     env -i PATH="$BOX/bin:$TOP/tools" TMPDIR="$BOX" bash "$TOP/repo/pam/lock-screen.sh" "$@" \
         >"$OUT" 2>&1 || STATUS=$?
     [ -z "$(find /etc -name '.face-auth.*' 2>/dev/null)" ] || fail "temporary file left behind"
+    [ -z "$(find /etc -name 'kde-face*' 2>/dev/null)" ] || fail "something is named kde-face"
 }
 
 fail() {
@@ -112,8 +127,10 @@ snapshot() {
 greeter() { { printf '\177ELF\0'; printf '%s' "$1" | sed 's/./&\x00/g'; printf 'end'; } >"$2"; }
 
 supported() {
-    greeter "xkde-fingerprintkde-face" "$GREETER"
+    greeter "xkde-fingerprintkde-smartcard" "$GREETER"
     printf '#%%PAM-1.0\nauth include system-local-login\n' >/usr/lib/pam.d/kde
+    # KDE ships this one whether or not there is fingerprint software.
+    printf '#%%PAM-1.0\n-auth required pam_fprintd.so\n' >"$VENDOR_FILE"
 }
 
 installed() {
@@ -131,7 +148,7 @@ case_installs_in_order() {
 enable --now face-auth.socket pam=no socket=yes service=yes"
     same "$SOCKET" "$TOP/repo/systemd/face-auth.socket"
     same "$SERVICE" "$TOP/repo/systemd/face-auth@.service"
-    same "$PAM_FILE" "$TOP/repo/pam/kde-face"
+    same "$PAM_FILE" "$TOP/repo/pam/kde-fingerprint"
     local file
     for file in "$SOCKET" "$SERVICE" "$PAM_FILE"; do
         [ "$(stat -c '%a %u:%g' "$file")" = "644 0:0" ] || fail "wrong mode or owner: $file"
@@ -192,7 +209,7 @@ case_reinstall_updates_our_files() {
     expect_status 0
     same "$SOCKET" "$TOP/repo/systemd/face-auth.socket"
     same "$SERVICE" "$TOP/repo/systemd/face-auth@.service"
-    same "$PAM_FILE" "$TOP/repo/pam/kde-face"
+    same "$PAM_FILE" "$TOP/repo/pam/kde-fingerprint"
 }
 
 skipped() {
@@ -206,8 +223,8 @@ skipped() {
 
 # Without a KDE lock screen there is nothing to tell the user.
 case_skips_without_greeter() { rm "$GREETER"; skipped; silent; }
-case_skips_greeter_without_kde_face() {
-    greeter "kde-fingerprintkde-smartcard" "$GREETER"
+case_skips_greeter_without_fingerprint_slot() {
+    greeter "kde-facekde-smartcard" "$GREETER"
     skipped
     said "KDE lock screen.*does not support"
 }
@@ -246,7 +263,7 @@ case_kde_pam_file_in_etc() {
 case_greeter_in_multiarch_libexec() {
     rm "$GREETER"
     mkdir -p /usr/lib/x86_64-linux-gnu/libexec
-    greeter "kde-face" /usr/lib/x86_64-linux-gnu/libexec/kscreenlocker_greet
+    greeter "kde-fingerprint" /usr/lib/x86_64-linux-gnu/libexec/kscreenlocker_greet
     run install
     expect_status 0
 }
@@ -254,7 +271,7 @@ case_greeter_in_multiarch_libexec() {
 case_greeter_in_libexec() {
     [ -d /usr/libexec ] || { echo "SKIP: there is no /usr/libexec here"; return 0; }
     rm "$GREETER"
-    greeter "kde-face" /usr/libexec/kscreenlocker_greet
+    greeter "kde-fingerprint" /usr/libexec/kscreenlocker_greet
     run install
     expect_status 0
 }
@@ -270,15 +287,65 @@ left_alone() {
 }
 
 case_leaves_foreign_file() { echo "auth required pam_howdy.so" >"$PAM_FILE"; left_alone "$PAM_FILE"; }
-case_leaves_packaged_file() { echo "auth required pam_howdy.so" >"$VENDOR_FILE"; left_alone "$VENDOR_FILE"; }
+# Fedora has KDE's file here, not in /usr/lib/pam.d.
+case_leaves_packaged_file() { mv "$VENDOR_FILE" "$PAM_FILE"; left_alone "$PAM_FILE"; }
 case_leaves_dangling_symlink() { ln -s /nonexistent "$PAM_FILE"; left_alone "$PAM_FILE"; }
 
 # Even a link to a file with our marker.
 case_leaves_symlink() {
-    cp "$TOP/repo/pam/kde-face" "$BOX/linked"
+    cp "$TOP/repo/pam/kde-fingerprint" "$BOX/linked"
     ln -s "$BOX/linked" "$PAM_FILE"
     left_alone "$PAM_FILE"
-    same "$BOX/linked" "$TOP/repo/pam/kde-face"
+    same "$BOX/linked" "$TOP/repo/pam/kde-fingerprint"
+}
+
+case_vendor_file_is_normal() {
+    cp -a "$VENDOR_FILE" "$BOX/vendor.before"
+    installed
+    same "$PAM_FILE" "$TOP/repo/pam/kde-fingerprint"
+    same "$VENDOR_FILE" "$BOX/vendor.before"
+    run remove
+    expect_status 0
+    absent "$PAM_FILE"
+    same "$VENDOR_FILE" "$BOX/vendor.before"
+}
+
+case_installs_without_vendor_file() {
+    rm "$VENDOR_FILE"
+    run install
+    expect_status 0
+}
+
+# fingerprint_software <file> — blocks a first install, and leaves an earlier one
+# exactly as it is.
+fingerprint_software() {
+    mkdir -p "$(dirname "$1")"
+    touch "$1"
+    left_alone "fingerprint software.*$1"
+    rm "$1"
+
+    installed
+    echo "# old" | tee -a "$SOCKET" "$SERVICE" "$PAM_FILE" >/dev/null
+    touch "$1"
+    left_alone "fingerprint software.*$1"
+    said "sudo rm $PAM_FILE"
+}
+
+case_fingerprint_module_blocks() { fingerprint_software /usr/lib/security/pam_fprintd.so; }
+case_fingerprint_module_in_multiarch_blocks() { fingerprint_software /usr/lib/x86_64-linux-gnu/security/pam_fprintd.so; }
+case_fingerprint_service_blocks() {
+    fingerprint_software /usr/share/dbus-1/system-services/net.reactivated.Fprint.service
+}
+
+# Turning face unlock off must work whatever else is installed.
+case_remove_with_fingerprint_software() {
+    installed
+    mkdir -p /usr/lib/security
+    touch /usr/lib/security/pam_fprintd.so
+    run remove
+    expect_status 0
+    absent "$PAM_FILE"
+    units_gone
 }
 
 case_socket_failure_means_no_pam_file() {
@@ -329,7 +396,7 @@ daemon-reload pam=no socket=no service=no"
     units_gone
 }
 
-# "sudo rm /etc/pam.d/kde-face" is the documented way to turn it off.
+# "sudo rm /etc/pam.d/kde-fingerprint" is the documented way to turn it off.
 case_remove_after_turning_it_off() {
     installed
     rm "$PAM_FILE"
@@ -355,7 +422,7 @@ case_remove_leaves_symlink() {
     run remove
     expect_status 4
     [ -L "$PAM_FILE" ] || fail "the symlink was removed"
-    same "$BOX/linked" "$TOP/repo/pam/kde-face"
+    same "$BOX/linked" "$TOP/repo/pam/kde-fingerprint"
     units_gone
 }
 
@@ -410,7 +477,6 @@ STUB
 }
 
 case_remove_nothing_installed() {
-    echo "auth required pam_howdy.so" >"$VENDOR_FILE"
     snapshot >"$BOX/before"
     run remove
     expect_status 3
@@ -466,11 +532,6 @@ if [ "${1:-}" = --inside ]; then
     cover
     cp "$BOX/bin/systemctl" "$BOX/systemctl.stub"
     assert_covered
-    # This computer's own greeter must not decide what the script does.
-    for file in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
-                /usr/lib/*/libexec/kscreenlocker_greet; do
-        [ ! -e "$file" ] || rm "$file"
-    done
     supported
     [ "$3" != probe ] || exit 0
     "case_$3"
@@ -508,7 +569,8 @@ rm -f "$TOP/tools/systemctl" "$TOP/tools/selinuxenabled"
 # What the script would change if a case escaped its namespace.
 real_system() {
     find /etc/pam.d /usr/lib/pam.d /etc/systemd/system /run/face-auth.sock \
-        /usr/libexec "$GREETER" /usr/lib/*/libexec \
+        /usr/libexec "$GREETER" /usr/lib/*/libexec /usr/lib/security /usr/lib/*/security \
+        /usr/share/dbus-1/system-services \
         -printf '%p %y %m %u:%g %s %T@ %l\n' 2>/dev/null | sort
 }
 real_system >"$TOP/real.before" || true
