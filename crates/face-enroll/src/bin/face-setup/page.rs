@@ -192,16 +192,22 @@ mod tests {
         let later = Duration::from_millis(200);
         let ask = |words, wait| {
             let mut page = Page::new(Vec::new(), std::io::BufReader::new(Slow(Some(words), wait)));
-            if wait == Duration::ZERO {
-                std::thread::sleep(Duration::from_millis(100));
-            }
             (page.may_save(), page.why_gone())
         };
         assert_eq!(ask(b"save\n", later), (true, "cancelled"));
         assert_eq!(ask(b"finish\nsave\n", later), (true, "cancelled"));
         assert_eq!(ask(b"finish\n", later), (false, "cancelled"));
         assert_eq!(ask(b"", later), (false, "cancelled"));
-        assert_eq!(ask(b"save\n", Duration::ZERO), (false, "cancelled"));
+        // Said too early, by a page that is still there.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"save\n").unwrap();
+        let mut page = Page::new(Vec::new(), std::io::BufReader::new(reader));
+        std::thread::sleep(later);
+        std::thread::spawn(move || {
+            std::thread::sleep(later);
+            drop(writer);
+        });
+        assert!(!page.may_save());
 
         let slow = Slow(Some(b"save\n"), later);
         let mut page = Page::new(Vec::new(), std::io::BufReader::new(slow));
