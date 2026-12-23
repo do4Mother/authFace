@@ -3,11 +3,13 @@ set -euo pipefail
 
 PURGE=false
 GUI_ONLY=false
+KDE_ONLY=false
 
 for arg in "$@"; do
     case "$arg" in
         --purge) PURGE=true ;;
         --gui)   GUI_ONLY=true ;;
+        --kde)   KDE_ONLY=true ;;
     esac
 done
 
@@ -45,6 +47,25 @@ else
     ICON_DIR="${XDG_DATA_HOME:-$ACTUAL_HOME/.local/share}/icons/hicolor/scalable/apps"
     APP_DIR="${XDG_DATA_HOME:-$ACTUAL_HOME/.local/share}/applications"
     GUI_DATA_DIR="${XDG_DATA_HOME:-$ACTUAL_HOME/.local/share}/face-auth-gtk"
+fi
+
+# The page of KDE's System Settings. The program that runs as root goes first.
+remove_kde_page() {
+    local dir
+    rm -f /usr/local/libexec/face-setup /usr/local/libexec/face-setup.new
+    rm -f /usr/share/polkit-1/actions/com.github.pfalkingham.authface.policy
+    rm -f /usr/share/applications/kcm_authface.desktop
+    for dir in /usr/lib /usr/lib64 /usr/lib/*; do
+        rm -f "$dir/qt6/plugins/plasma/kcms/systemsettings/"kcm_authface.so{,.new}
+    done
+    rmdir /usr/local/libexec 2>/dev/null || true
+}
+
+if [ "$KDE_ONLY" = true ]; then
+    echo "Removing the page from KDE's System Settings..."
+    remove_kde_page
+    echo "Done. Face unlock and your registered face are unchanged."
+    exit 0
 fi
 
 if [ "$GUI_ONLY" = true ]; then
@@ -160,6 +181,9 @@ rm -f "$BIN_DIR/face-auth"
 rm -f "$BIN_DIR/face-enroll"
 rm -f "$BIN_DIR/face-wallet"
 rm -f "$BIN_DIR/face-auth-gtk"
+
+echo "Removing the page from KDE's System Settings..."
+remove_kde_page
 
 echo "Removing model and SELinux policy..."
 rm -rf "$SHARE_DIR"

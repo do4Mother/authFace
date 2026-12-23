@@ -58,6 +58,7 @@ saved faces are no longer accepted. Until then, use your password.
 - **Configurable** via `/etc/face-auth.toml`, `~/.config/face-auth.toml`, or environment variables
 - **Built-in capture timeout** (5s default) — camera hang won't lock you out
 - **GTK4 settings GUI** — select IR camera, adjust threshold, preview live feed, enroll, improve matching, and test face recognition
+- **Page in KDE System Settings** (optional): register your face by moving your head in a circle, add another look, and test it
 - **Works on immutable distros** — no `rpm-ostree layer`, no package installs, no `/usr` modification
 
 ## Quick Start
@@ -74,6 +75,9 @@ sudo -k && sudo true   # triggers IR camera → exit 0
 
 # 4. (Optional) Install the settings GUI
 sudo ./deploy-gui.sh
+
+#    or, on KDE Plasma, the page in System Settings
+sudo ./deploy-kde.sh
 
 # 5. Launch the GUI from app menu: "Face Authentication Settings"
 #    or run: face-auth-gtk
@@ -266,6 +270,20 @@ Automatically detects whether `/usr` is writable:
 
 Launch from the application menu: **Face Authentication Settings**, or run `face-auth-gtk`.
 
+### KDE System Settings page (optional)
+
+```bash
+sudo ./deploy-kde.sh
+```
+
+Run `deploy.sh` first. The page is built on this computer, so it needs a compiler,
+CMake and the development files of Qt 6.10 or later and KDE; the script names the
+packages if the build fails. `/usr` must be writable. Open **System Settings >
+Security & Privacy > Face Unlock**.
+
+Face unlock does not need the page. After a large update of Plasma the page may be
+missing: run the script again.
+
 ### Uninstall
 
 ```bash
@@ -274,6 +292,9 @@ sudo ./uninstall.sh
 
 # Remove only the optional GUI
 sudo ./uninstall.sh --gui
+
+# Remove only the KDE System Settings page
+sudo ./uninstall.sh --kde
 
 # Remove everything including face embeddings
 sudo ./uninstall.sh --purge
@@ -366,6 +387,28 @@ sometimes, enrol without them, put them on, and run the second command.
 
 CLI options: `--frames`, `--interval`, `--device`, `--threshold`, `--model`,
 `--embeddings-dir`, `--improve`, `-v`.
+
+### In KDE System Settings
+
+**Register your face** opens a window with a ring around the camera picture. Look
+straight at the camera, then move your head slowly in a circle until the ring is
+green. Once five of the eight directions are done you can also press **Finish**.
+**I cannot move my head** takes only straight pictures.
+
+- It takes 19 pictures, where `face-enroll` takes 5. In a short test with one person,
+  more pictures gave higher scores. Turning the head did not add to that.
+- The face you had stays until the new one is complete. Cancelling, closing the
+  window, an error, or more than 90 seconds change nothing.
+- **Add another look** first checks that you match the registered face. Every added
+  look also makes it a little easier for someone else to match.
+- Registering, adding and testing ask for an administrator's password each time. The
+  page itself runs as you and only shows what `/usr/local/libexec/face-setup` reports.
+  That program runs as root, registers only the user who started it, uses only the
+  built-in camera, and writes no picture to disk.
+- It refuses to start if the password prompt (PAM service `polkit-1`) accepts a face.
+  Otherwise whoever passes for you could register themselves.
+
+### In the GTK app
 
 The GUI's **Enroll Face**, **Improve Matching** and **Test Authentication**
 buttons run the same helpers through `pkexec`, so you get a graphical
@@ -992,9 +1035,11 @@ authFace/
         user.rs              # NSS lookup + username validation
         verify.rs            # Cosine similarity
     face-auth/               # PAM binary (stdin-less, requires PAM_USER)
-    face-enroll/             # Enrollment CLI
+    face-enroll/             # Enrollment CLI, and face-setup, the root helper of the KDE page
     pam-authface/            # PAM module for login managers (runs face-auth)
     face-auth-gtk/           # GTK4 settings GUI
+  kde/                       # Page for KDE System Settings (C++ and QML), and its polkit rules
+    preview/run.sh           # Shows the registration window with a pretend head, no camera
   config/
     face-auth.toml.example   # Documented config template
   data/
@@ -1019,10 +1064,11 @@ authFace/
     login-manager-test.sh    # Tests for pam/login-manager.sh
     lock-screen-test.sh      # Tests for pam/lock-screen.sh, in a user namespace
     face-wallet-test.sh      # Tests for wallet/face-wallet, in a user namespace
-    deploy-test.sh           # Tests for deploy.sh and uninstall.sh, in a user namespace
+    deploy-test.sh           # Tests for the install scripts, in a user namespace
   deploy.sh                  # Core auth installer
   deploy-gui.sh              # Optional GUI installer
-  uninstall.sh               # Removal script (--gui, --purge flags)
+  deploy-kde.sh              # Optional installer for the KDE System Settings page
+  uninstall.sh               # Removal script (--gui, --kde, --purge flags)
 ```
 
 ## License

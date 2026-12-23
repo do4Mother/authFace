@@ -50,6 +50,9 @@ cover() {
     local dir backing
     mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,run,sysfs,units,pam.d,local/bin,local/lib,varlib,vendor,home}
     mkdir -p "$BOX/local/share/face-auth"
+    # Directories the settings page goes to. In the scratch layer they are ours to write to.
+    mkdir -p "$BOX"/share/{polkit-1/actions,applications} \
+        "$BOX/lib/qt6/plugins/plasma/kcms/systemsettings"
     # Models already in place, so nothing is downloaded.
     echo stub >"$BOX/local/share/face-auth/w600k_mbf.onnx"
     echo stub >"$BOX/local/share/face-auth/det_500m.onnx"
@@ -80,6 +83,8 @@ cover() {
         fi
     done
     rm -f /usr/lib/kscreenlocker_greet
+    # The page may be installed on this computer.
+    rm -f "$KDE_POLICY" "$KDE_DESKTOP" "$KDE_PAGE"
     if [ -e /usr/bin/systemctl ]; then
         mount --bind "$TOP/tools/systemctl" "$(readlink -f /usr/bin/systemctl)"
     fi
@@ -808,6 +813,113 @@ case_lock_screen_socket_failure() {
     not_said "face unlock is set up"
 }
 
+# ---- deploy-kde.sh ----
+
+KDE_HELPER=/usr/local/libexec/face-setup
+KDE_POLICY=/usr/share/polkit-1/actions/com.github.pfalkingham.authface.policy
+KDE_DESKTOP=/usr/share/applications/kcm_authface.desktop
+KDE_PAGE=/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_authface.so
+
+deploy_kde() { run "$REPO" ./deploy-kde.sh; }
+
+# A cargo and a cmake that produce stubs. $BOX/kde-fails names the step that fails.
+with_kde_tools() {
+    cat >"$BOX/bin/cargo" <<'CARGO'
+#!/bin/bash
+[ "$*" = "build --release -p face-enroll --bin face-setup" ] || exit 1
+[ "$(cat "$BOX/kde-fails" 2>/dev/null)" != cargo ] || exit 101
+mkdir -p target/release
+echo "face-setup $(cat "$BOX/version" 2>/dev/null)" >target/release/face-setup
+CARGO
+    cat >"$BOX/bin/cmake" <<'CMAKE'
+#!/bin/bash
+step="$1"
+[ "$(cat "$BOX/kde-fails" 2>/dev/null)" != "cmake $step" ] || exit 1
+[ "$step" = --install ] || exit 0
+mkdir -p "$DESTDIR/usr/lib/qt6/plugins/plasma/kcms/systemsettings" "$DESTDIR/usr/share/applications"
+echo page >"$DESTDIR/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_authface.so"
+echo entry >"$DESTDIR/usr/share/applications/kcm_authface.desktop"
+CMAKE
+    chmod +x "$BOX/bin/cargo" "$BOX/bin/cmake"
+}
+
+no_kde_page() {
+    local file
+    for file in "$KDE_HELPER" "$KDE_POLICY" "$KDE_DESKTOP" "$KDE_PAGE"; do absent "$file"; done
+}
+
+case_kde_page_installed() {
+    installed
+    snapshot /etc/pam.d /etc/face-auth.toml "$UNITS" >"$BOX/before"
+    with_kde_tools
+    deploy_kde
+    expect_status 0
+    for file in "$KDE_HELPER" "$KDE_PAGE"; do
+        [ "$(stat -c '%a %u:%g' "$file")" = "755 0:0" ] || fail "wrong mode or owner: $file"
+    done
+    for file in "$KDE_POLICY" "$KDE_DESKTOP"; do
+        [ "$(stat -c '%a %u:%g' "$file")" = "644 0:0" ] || fail "wrong mode or owner: $file"
+    done
+    same "$KDE_POLICY" "$REPO/kde/com.github.pfalkingham.authface.policy"
+    said "Security & Privacy"
+    # Nothing that decides who gets in was touched.
+    snapshot /etc/pam.d /etc/face-auth.toml "$UNITS" >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+    # An update replaces it and leaves nothing else.
+    echo 2 >"$BOX/version"
+    deploy_kde
+    expect_status 0
+    [ "$(cat "$KDE_HELPER")" = "face-setup 2" ] || fail "not updated"
+    [ "$(ls -A /usr/local/libexec)" = face-setup ] || fail "temporary file left behind"
+    [ "$(ls "$KDE_PAGE"*)" = "$KDE_PAGE" ] || fail "temporary file left behind"
+}
+
+case_kde_page_needs_face_unlock() {
+    with_kde_tools
+    deploy_kde
+    expect_status 1
+    said "deploy.sh"
+    no_kde_page
+}
+
+case_kde_page_failed_build() {
+    installed
+    with_kde_tools
+    for step in cargo "cmake -S" "cmake --build" "cmake --install"; do
+        echo "$step" >"$BOX/kde-fails"
+        deploy_kde
+        expect_status 1
+        said "build failed"
+        no_kde_page
+    done
+}
+
+case_kde_page_uninstalled_alone() {
+    installed
+    snapshot /etc/pam.d /etc/face-auth.toml /usr/local >"$BOX/before"
+    with_kde_tools
+    deploy_kde
+    expect_status 0
+    present "$KDE_PAGE"
+    uninstall --kde
+    expect_status 0
+    no_kde_page
+    snapshot /etc/pam.d /etc/face-auth.toml /usr/local >"$BOX/after"
+    same "$BOX/before" "$BOX/after"
+}
+
+case_kde_page_uninstalled_with_the_rest() {
+    installed
+    with_kde_tools
+    deploy_kde
+    expect_status 0
+    present "$KDE_PAGE"
+    uninstall
+    expect_status 0
+    no_kde_page
+    absent /usr/local/bin/face-auth
+}
+
 # ---- uninstall.sh ----
 
 case_uninstall_lock_screen() {
@@ -1244,7 +1356,7 @@ real_system() {
 real_system >"$TOP/real.before"
 
 mkdir "$TOP/repo"
-for item in Cargo.toml Cargo.lock README.md crates config pam selinux systemd wallet deploy.sh uninstall.sh; do
+for item in Cargo.toml Cargo.lock README.md crates config pam selinux systemd wallet kde deploy.sh deploy-kde.sh uninstall.sh; do
     cp -a "$SOURCE/$item" "$TOP/repo/"
 done
 

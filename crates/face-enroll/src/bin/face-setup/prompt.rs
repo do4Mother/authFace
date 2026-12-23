@@ -9,6 +9,8 @@ use std::path::Path;
 /// Where PAM looks, first match first.
 pub const PAM_DIRS: [&str; 3] = ["/etc/pam.d", "/usr/lib/pam.d", "/usr/etc/pam.d"];
 const SERVICE: &str = "polkit-1";
+/// This one and others for Linux.
+const FACE_PROGRAMS: [&str; 5] = ["face-auth", "face_auth", "authface", "howdy", "howy"];
 
 /// Also true if that cannot be told.
 pub fn accepts_face(dirs: &[&Path]) -> bool {
@@ -27,7 +29,7 @@ fn mentions_face(service: &str, dirs: &[&Path], seen: &mut BTreeSet<String>) -> 
     let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).replace("\\\n", " ");
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("");
-        if ["face-auth", "face_auth", "authface"].iter().any(|name| line.contains(name)) {
+        if FACE_PROGRAMS.iter().any(|name| line.contains(name)) {
             return Some(true);
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -72,6 +74,7 @@ mod tests {
         for line in [
             "auth sufficient pam_exec.so quiet /usr/local/bin/face-auth",
             "auth sufficient \\\n /usr/local/lib/security/pam_authface.so",
+            "auth sufficient pam_howdy.so",
             "auth substack deeper",
             "@include deeper",
         ] {
