@@ -2,6 +2,7 @@
 name = "face-enroll"
 version = "0.1.0"
 edition = "2021"
+default-run = "face-enroll"
 
 [dependencies]
 face-auth-core = { path = "../face-auth-core" }

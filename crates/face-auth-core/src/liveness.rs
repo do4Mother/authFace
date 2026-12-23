@@ -137,6 +137,13 @@ impl Sample {
     }
 }
 
+/// Where the nose is relative to the eyes and the mouth: sideways from the middle,
+/// as a share of the distance between the eyes, and downwards from the eyes, as a
+/// share of the distance to the mouth. As the camera sees it, not mirrored.
+pub(crate) fn nose_position(landmarks: &Landmarks) -> Option<[f32; 2]> {
+    Sample::new(landmarks).map(|sample| sample.nose)
+}
+
 fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }

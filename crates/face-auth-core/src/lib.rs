@@ -3,6 +3,7 @@ pub mod capture;
 pub mod config;
 pub mod detector;
 pub mod error;
+pub mod guided;
 pub mod handover;
 mod illuminator;
 pub mod inference;
@@ -21,6 +22,7 @@ pub use crate::config::FaceAuthConfig;
 use crate::config::Liveness;
 use crate::detector::{assess_frame, FaceDetector, FrameQuality};
 use crate::error::FaceAuthError;
+use crate::guided::{only_face, Seen};
 use crate::handover::Handover;
 use crate::inference::FaceEncoder;
 use crate::limit::{Attempt, ScanLimit};
@@ -117,6 +119,53 @@ impl FaceAuth {
         limit.check(limit::now)?;
         let handover = (config.liveness() == Liveness::Log).then(|| Handover::new(dir));
         Ok(Self { limit: Some(limit), handover, ..Self::new(config)? })
+    }
+
+    /// For registering and testing a face from the settings. Failed scans are not
+    /// counted, and the camera is taken from a measurement that is still running.
+    pub fn for_setup(config: FaceAuthConfig) -> Result<Self> {
+        let handover = Handover::new(Path::new(limit::LIMIT_DIR));
+        Ok(Self { handover: Some(handover), ..Self::new(config)? })
+    }
+
+    /// Registers `user` with [`guided::Guide`]. With `add`, keeps what is saved.
+    ///
+    /// Saves once, at the end. Until then, and if anything fails, the registered face
+    /// stays as it is.
+    pub fn register(
+        &mut self,
+        user: &str,
+        add: bool,
+        screen: &mut dyn guided::Screen,
+    ) -> Result<guided::Next> {
+        let dir = self.config.embeddings_dir();
+        let saved = if add { Some(EmbeddingStore::load(user, &dir)?.embeddings) } else { None };
+        let guide = match guided::Guide::new(saved, self.config.threshold()) {
+            Ok(guide) => guide,
+            Err(failure) => return Ok(guided::Next::Failed(failure)),
+        };
+
+        let mut cam = open_when_free(self.handover.as_ref(), &mut || self.config.open_camera())?;
+        let start = Instant::now();
+        let timeout = self.config.capture_timeout_ms();
+        let (encoder, detector) = (&mut self.encoder, &self.detector);
+        let mut capture = |stop: &dyn Fn() -> bool| cam.capture_illuminated_frame_until(timeout, stop);
+        let mut look = |frame: &IrFrame| {
+            if assess_frame(frame) != FrameQuality::Ok {
+                return Ok(Seen::Unclear);
+            }
+            let face = match only_face(detector.find_faces(frame)?, frame.width, frame.height) {
+                Ok(face) => face,
+                Err(seen) => return Ok(seen),
+            };
+            let embedding = encode_face(encoder, frame, &face.landmarks)?;
+            Ok(Seen::Face { embedding, landmarks: face.landmarks })
+        };
+        let next = guided::run(guide, screen, &mut capture, &mut look, &|| start.elapsed())?;
+        if let guided::Next::Finished(embeddings) = &next {
+            EmbeddingStore { embeddings: embeddings.clone() }.save(user, &dir)?;
+        }
+        Ok(next)
     }
 
     pub fn config(&self) -> &FaceAuthConfig {
@@ -359,9 +408,13 @@ fn embed(
     let Some(face) = detector.find_face(frame)? else {
         return Ok(None);
     };
-    let crop = align_face(frame, &face.landmarks)?;
+    Ok(Some((encode_face(encoder, frame, &face.landmarks)?, face.landmarks)))
+}
+
+fn encode_face(encoder: &mut FaceEncoder, frame: &IrFrame, landmarks: &Landmarks) -> Result<Vec<f32>> {
+    let crop = align_face(frame, landmarks)?;
     let input = crate::preprocess::preprocess_ir_frame(&crop)?;
-    Ok(Some((encoder.encode(input.view())?, face.landmarks)))
+    encoder.encode(input.view())
 }
 
 fn measure_until(start: Instant, matched_at: Instant) -> Instant {

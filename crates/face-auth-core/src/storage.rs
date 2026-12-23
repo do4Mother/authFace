@@ -17,7 +17,7 @@ const EMBEDDING_DIM: u32 = 512;
 /// `count` is read straight off disk and drives an allocation, so it is
 /// bounded before use: an unbounded `u32` here asks for ~96 GB and aborts
 /// the process. Enrolment adds 5 at a time, so this is generous in practice.
-const MAX_EMBEDDINGS: u32 = 256;
+pub(crate) const MAX_EMBEDDINGS: u32 = 256;
 
 /// Biometric templates. Readable only by root — see `deploy.sh`.
 const EMBEDDINGS_FILE_MODE: u32 = 0o600;

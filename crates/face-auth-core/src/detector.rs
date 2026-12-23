@@ -108,9 +108,14 @@ impl FaceDetector {
     ///
     /// Takes the frame as captured, without contrast equalisation.
     pub fn find_face(&self, frame: &IrFrame) -> anyhow::Result<Option<Face>> {
+        Ok(largest(self.find_faces(frame)?))
+    }
+
+    /// Every face in the frame that can be cropped.
+    pub fn find_faces(&self, frame: &IrFrame) -> anyhow::Result<Vec<Face>> {
         let outputs = self.model.run(tvec!(detector_input(frame)?.into_tvalue()))?;
         let faces = decode(&views(&outputs)?, input_scale(frame.width, frame.height), self.threshold)?;
-        Ok(choose(faces, frame.width, frame.height))
+        Ok(distinct(faces, frame.width, frame.height))
     }
 }
 
@@ -262,8 +267,8 @@ fn decode(
     Ok(faces)
 }
 
-/// The largest face, judged by the best candidate for each.
-fn choose(mut faces: Vec<Face>, width: u32, height: u32) -> Option<Face> {
+/// The best candidate for each face.
+fn distinct(mut faces: Vec<Face>, width: u32, height: u32) -> Vec<Face> {
     faces.retain(|f| usable(&f.landmarks, width, height));
     faces.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut distinct: Vec<Face> = Vec::new();
@@ -272,7 +277,11 @@ fn choose(mut faces: Vec<Face>, width: u32, height: u32) -> Option<Face> {
             distinct.push(face);
         }
     }
-    distinct.into_iter().max_by(|a, b| a.area().total_cmp(&b.area()))
+    distinct
+}
+
+fn largest(faces: Vec<Face>) -> Option<Face> {
+    faces.into_iter().max_by(|a, b| a.area().total_cmp(&b.area()))
 }
 
 /// Cheap "is this frame worth running inference on" check.
@@ -314,6 +323,10 @@ pub fn raw_frame_has_content(frame: &IrFrame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn choose(faces: Vec<Face>, width: u32, height: u32) -> Option<Face> {
+        largest(distinct(faces, width, height))
+    }
     use tract_ndarray::ArrayD;
 
     /// Build a frame from 8-bit values, widened the way `capture_frame` does.
@@ -468,6 +481,14 @@ mod tests {
     fn best_score_wins_within_one_face() {
         let faces = vec![face(0.6, 100.0, 100.0, 104.0), face(0.8, 102.0, 102.0, 100.0)];
         assert_eq!(choose(faces, 640, 360).unwrap().score, 0.8);
+    }
+
+    #[test]
+    fn two_faces_are_told_apart() {
+        let one = vec![face(0.6, 100.0, 100.0, 104.0), face(0.8, 102.0, 102.0, 100.0)];
+        assert_eq!(distinct(one.clone(), 640, 360).len(), 1);
+        let two = [one, vec![face(0.6, 400.0, 100.0, 60.0)]].concat();
+        assert_eq!(distinct(two, 640, 360).len(), 2);
     }
 
     #[test]

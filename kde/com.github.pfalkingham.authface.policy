@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>authFace</vendor>
+
+  <!-- auth_admin, not auth_admin_keep: a password typed for something else a moment ago
+       must not let a face be registered. -->
+  <action id="com.github.pfalkingham.authface.register">
+    <description>Register a face</description>
+    <message>Enter the password to register a face that unlocks this computer</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/face-setup</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">register</annotate>
+  </action>
+
+  <action id="com.github.pfalkingham.authface.add">
+    <description>Add another look to a registered face</description>
+    <message>Enter the password to add another look to your registered face</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/face-setup</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">add</annotate>
+  </action>
+
+  <!-- A password too: without one, somebody could try faces here without a limit. -->
+  <action id="com.github.pfalkingham.authface.test">
+    <description>Test a registered face</description>
+    <message>Enter the password to test your registered face</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/face-setup</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">test</annotate>
+  </action>
+
+  <!-- Answers only whether the caller's own face is registered. -->
+  <action id="com.github.pfalkingham.authface.status">
+    <description>See whether your face is registered</description>
+    <message>Enter the password to see whether your face is registered</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/face-setup</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">status</annotate>
+  </action>
+</policyconfig>
