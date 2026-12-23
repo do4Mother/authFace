@@ -130,8 +130,12 @@ pub struct Attempt<'a> {
 }
 
 impl<'a> Attempt<'a> {
-    pub fn new(limit: Option<&'a ScanLimit>) -> Self {
-        Self { limit, counted: false }
+    /// Fails if face unlock is paused, so that no scan can go without the check.
+    pub fn start(limit: Option<&'a ScanLimit>, now: u64) -> Result<Self> {
+        if let Some(limit) = limit {
+            limit.check(now)?;
+        }
+        Ok(Self { limit, counted: false })
     }
 
     /// To be called for every picture of a face, before acting on the result.
@@ -249,7 +253,7 @@ mod tests {
     fn a_scan_counts_once() {
         let dir = Dir::new("once");
         let limit = dir.limit("anna");
-        let mut attempt = Attempt::new(Some(&limit));
+        let mut attempt = Attempt::start(Some(&limit), 100).unwrap();
         for _ in 0..10 {
             attempt.judged(false, 100).unwrap();
         }
@@ -261,7 +265,7 @@ mod tests {
         let dir = Dir::new("cancelled");
         let limit = dir.limit("anna");
         for _ in 0..5 {
-            Attempt::new(Some(&limit)).judged(false, 100).unwrap();
+            Attempt::start(Some(&limit), 100).unwrap().judged(false, 100).unwrap();
         }
         assert!(pause(limit.check(100)).is_some());
     }
@@ -270,7 +274,7 @@ mod tests {
     fn a_late_match_is_not_a_failure() {
         let dir = Dir::new("late");
         let limit = dir.limit("anna");
-        let mut attempt = Attempt::new(Some(&limit));
+        let mut attempt = Attempt::start(Some(&limit), 100).unwrap();
         attempt.judged(false, 100).unwrap();
         attempt.judged(true, 100).unwrap();
         assert_eq!(limit.failed(100).unwrap(), 1);
@@ -278,7 +282,7 @@ mod tests {
 
     #[test]
     fn without_a_limit_nothing_is_counted() {
-        let mut attempt = Attempt::new(None);
+        let mut attempt = Attempt::start(None, 100).unwrap();
         attempt.judged(false, 100).unwrap();
         attempt.judged(true, 100).unwrap();
     }

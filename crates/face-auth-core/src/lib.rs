@@ -74,17 +74,8 @@ impl FaceAuth {
         &self.config
     }
 
-    /// The embedding of the largest face in `frame`, or `None` without a face.
-    ///
-    /// Enrolment and authentication both use this, so that they always compare
-    /// the same thing: the straightened face, and nothing of the room.
     fn embed(&mut self, frame: &IrFrame) -> Result<Option<Vec<f32>>> {
-        let Some(face) = self.detector.find_face(frame)? else {
-            return Ok(None);
-        };
-        let crop = align_face(frame, &face.landmarks)?;
-        let input = crate::preprocess::preprocess_ir_frame(&crop)?;
-        Ok(Some(self.encoder.encode(input.view())?))
+        embed(&mut self.encoder, &mut self.detector, frame)
     }
 
     /// Keep capturing until a frame matches or the scan window closes.
@@ -111,110 +102,19 @@ impl FaceAuth {
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
 
-        // Again, because another scan may have failed in the meantime.
-        if let Some(limit) = &self.limit {
-            limit.check(limit::now()?)?;
-        }
-        // Taken out while the scan runs, because `embed` needs all of `self`.
-        let limit = self.limit.take();
-        let result = self.scan(&store, limit.as_ref(), duration_ms, interval_ms, stop);
-        self.limit = limit;
-        result
-    }
-
-    fn scan(
-        &mut self,
-        store: &EmbeddingStore,
-        limit: Option<&ScanLimit>,
-        duration_ms: u64,
-        interval_ms: u64,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<Option<bool>> {
-        let t0 = Instant::now();
-        let mut attempt = Attempt::new(limit);
+        // Checks the limit again: another scan may have failed in the meantime.
+        let attempt = Attempt::start(self.limit.as_ref(), limit::now()?)?;
         let mut cam = self.config.open_camera()?;
         tracing::debug!(elapsed = ?t0.elapsed(), "camera open");
 
-        let deadline = Instant::now() + Duration::from_millis(duration_ms);
-        let mut frame_num: usize = 0;
-        let mut consecutive_errors = 0u32;
-        let mut frames_captured: usize = 0;
-        let mut last_error = None;
-        let mut last_reject: Option<FrameQuality> = None;
-
-        // Wait out the remainder of the interval without overrunning the window.
-        let nap = |deadline: Instant| {
-            let left = deadline.saturating_duration_since(Instant::now());
-            pause(Duration::from_millis(interval_ms).min(left), stop);
+        let (timeout, threshold) = (self.config.capture_timeout_ms(), self.config.threshold());
+        let (encoder, detector) = (&mut self.encoder, &mut self.detector);
+        let mut capture = || cam.capture_illuminated_frame_until(timeout, stop);
+        let mut judge = |frame: &IrFrame| match embed(encoder, detector, frame)? {
+            Some(embedding) => verify_embedding(&embedding, &store, threshold).map(Some),
+            None => Ok(None),
         };
-
-        loop {
-            if stop() {
-                return Ok(None);
-            }
-            if Instant::now() >= deadline {
-                // If nothing ever reached the detector, say why: "no match" and
-                // "the illuminator never fired" need very different fixes.
-                match last_reject {
-                    Some(q) => tracing::debug!(
-                        frames = frame_num,
-                        "scan window elapsed; no frame passed quality checks — last: {q}"
-                    ),
-                    None => tracing::debug!(frames = frame_num, "scan window elapsed without a match"),
-                }
-                return close_window(frames_captured, last_error).map(Some);
-            }
-
-            frame_num += 1;
-            let timeout = self.config.capture_timeout_ms();
-            let frame = match cam.capture_illuminated_frame_until(timeout, stop) {
-                Ok(f) => {
-                    consecutive_errors = 0;
-                    frames_captured += 1;
-                    f
-                }
-                Err(e) => {
-                    // Not a camera error: `stop` ends the wait for a frame.
-                    if stop() {
-                        return Ok(None);
-                    }
-                    consecutive_errors += 1;
-                    tracing::warn!(frame = frame_num, error = %e, "capture failed");
-                    if consecutive_errors >= 3 {
-                        return Err(e);
-                    }
-                    last_error = Some(e);
-                    nap(deadline);
-                    continue;
-                }
-            };
-
-            let quality = assess_frame(&frame);
-            if quality != FrameQuality::Ok {
-                tracing::trace!(frame = frame_num, %quality, "frame rejected");
-                last_reject = Some(quality);
-                nap(deadline);
-                continue;
-            }
-
-            let Some(embedding) = self.embed(&frame)? else {
-                nap(deadline);
-                continue;
-            };
-
-            let matched = verify_embedding(&embedding, store, self.config.threshold())?;
-            match attempt.judged(matched, limit::now()?) {
-                Ok(()) => {}
-                Err(e) if matched => tracing::warn!("cannot clear the failed scans: {e:#}"),
-                Err(e) => return Err(e.context("cannot count a failed scan")),
-            }
-            if matched {
-                tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
-                return Ok(Some(true));
-            }
-
-            nap(deadline);
-        }
+        scan_pictures(attempt, duration_ms, interval_ms, stop, &mut capture, &mut judge)
     }
 
     fn capture_embeddings(
@@ -351,6 +251,115 @@ fn close_window(frames_captured: usize, last_error: Option<anyhow::Error>) -> Re
     }
 }
 
+/// The embedding of the largest face in `frame`, or `None` without a face.
+///
+/// Enrolment and authentication both use this, so that they always compare the
+/// same thing: the straightened face, and nothing of the room.
+fn embed(
+    encoder: &mut FaceEncoder,
+    detector: &mut FaceDetector,
+    frame: &IrFrame,
+) -> Result<Option<Vec<f32>>> {
+    let Some(face) = detector.find_face(frame)? else {
+        return Ok(None);
+    };
+    let crop = align_face(frame, &face.landmarks)?;
+    let input = crate::preprocess::preprocess_ir_frame(&crop)?;
+    Ok(Some(encoder.encode(input.view())?))
+}
+
+/// Judge pictures from `capture` until one matches or the window closes.
+///
+/// `judge` says whether the face in a picture matches, or `None` without a face.
+/// Every one of its answers is counted before it is acted on.
+fn scan_pictures(
+    mut attempt: Attempt<'_>,
+    duration_ms: u64,
+    interval_ms: u64,
+    stop: &dyn Fn() -> bool,
+    capture: &mut dyn FnMut() -> Result<IrFrame>,
+    judge: &mut dyn FnMut(&IrFrame) -> Result<Option<bool>>,
+) -> Result<Option<bool>> {
+    let t0 = Instant::now();
+    let deadline = Instant::now() + Duration::from_millis(duration_ms);
+    let mut frame_num: usize = 0;
+    let mut consecutive_errors = 0u32;
+    let mut frames_captured: usize = 0;
+    let mut last_error = None;
+    let mut last_reject: Option<FrameQuality> = None;
+
+    // Wait out the remainder of the interval without overrunning the window.
+    let nap = |deadline: Instant| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        pause(Duration::from_millis(interval_ms).min(left), stop);
+    };
+
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            // If nothing ever reached the detector, say why: "no match" and
+            // "the illuminator never fired" need very different fixes.
+            match last_reject {
+                Some(q) => tracing::debug!(
+                    frames = frame_num,
+                    "scan window elapsed; no frame passed quality checks — last: {q}"
+                ),
+                None => tracing::debug!(frames = frame_num, "scan window elapsed without a match"),
+            }
+            return close_window(frames_captured, last_error).map(Some);
+        }
+
+        frame_num += 1;
+        let frame = match capture() {
+            Ok(f) => {
+                consecutive_errors = 0;
+                frames_captured += 1;
+                f
+            }
+            Err(e) => {
+                // Not a camera error: `stop` ends the wait for a frame.
+                if stop() {
+                    return Ok(None);
+                }
+                consecutive_errors += 1;
+                tracing::warn!(frame = frame_num, error = %e, "capture failed");
+                if consecutive_errors >= 3 {
+                    return Err(e);
+                }
+                last_error = Some(e);
+                nap(deadline);
+                continue;
+            }
+        };
+
+        let quality = assess_frame(&frame);
+        if quality != FrameQuality::Ok {
+            tracing::trace!(frame = frame_num, %quality, "frame rejected");
+            last_reject = Some(quality);
+            nap(deadline);
+            continue;
+        }
+
+        let Some(matched) = judge(&frame)? else {
+            nap(deadline);
+            continue;
+        };
+        match attempt.judged(matched, limit::now()?) {
+            Ok(()) => {}
+            Err(e) if matched => tracing::warn!("cannot clear the failed scans: {e:#}"),
+            Err(e) => return Err(e.context("cannot count a failed scan")),
+        }
+        if matched {
+            tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
+            return Ok(Some(true));
+        }
+
+        nap(deadline);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +369,57 @@ mod tests {
         let config = FaceAuthConfig::default();
         assert_eq!(config.threshold(), 0.6);
         assert!(config.validate().is_ok());
+    }
+
+    /// A picture that is good enough to look for a face in.
+    fn picture() -> Result<IrFrame> {
+        let data = (0..64 * 64).map(|i| (i % 64) as u16 * 1000).collect();
+        Ok(IrFrame { data, width: 64, height: 64 })
+    }
+
+    #[test]
+    fn scans_cancelled_after_a_wrong_face_still_count() {
+        let dir = std::env::temp_dir().join(format!("authface-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let limit = ScanLimit::new(&dir, "anna").unwrap();
+        for n in 1..=limit::MAX_FAILURES {
+            let attempt = Attempt::start(Some(&limit), limit::now().unwrap()).unwrap();
+            let seen = std::cell::Cell::new(false);
+            let result = scan_pictures(attempt, 5000, 1, &|| seen.get(), &mut picture, &mut |_| {
+                seen.set(true);
+                Ok(Some(false))
+            });
+            assert_eq!(result.unwrap(), None, "scan {n}");
+        }
+        let error = Attempt::start(Some(&limit), limit::now().unwrap()).err().unwrap();
+        assert!(matches!(error.downcast_ref(), Some(FaceAuthError::Paused { .. })), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scans_without_a_face_do_not_count() {
+        let dir = std::env::temp_dir().join(format!("authface-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let limit = ScanLimit::new(&dir, "anna").unwrap();
+        let attempt = Attempt::start(Some(&limit), limit::now().unwrap()).unwrap();
+        let result = scan_pictures(attempt, 20, 1, &|| false, &mut picture, &mut |_| Ok(None));
+        assert_eq!(result.unwrap(), Some(false));
+        assert_eq!(limit.failed(limit::now().unwrap()).unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_that_cannot_be_counted_ends_the_scan() {
+        let dir = std::env::temp_dir().join(format!("authface-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let limit = ScanLimit::new(&dir, "anna").unwrap();
+        let attempt = Attempt::start(Some(&limit), limit::now().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The next picture would match.
+        let mut answers = [Ok(Some(false)), Ok(Some(true))].into_iter();
+        let result =
+            scan_pictures(attempt, 5000, 1, &|| false, &mut picture, &mut |_| answers.next().unwrap());
+        assert!(result.is_err());
     }
 
     #[test]

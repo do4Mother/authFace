@@ -14,10 +14,7 @@ pub enum FaceAuthError {
     #[error("Verification failed: {0}")]
     VerificationFailed(String),
 
-    #[error(
-        "no built-in infrared camera found; to use an external one, set \
-         allow_external_camera = true in /etc/face-auth.toml"
-    )]
+    #[error("no infrared camera found")]
     NoCamera,
 
     #[error(
@@ -34,7 +31,7 @@ pub enum FaceAuthError {
     #[error("cannot read {path}; use the password, and delete that file with sudo")]
     DamagedLimit { path: String },
 
-    #[error("Camera busy")]
+    #[error("the camera is in use by another program")]
     CameraBusy,
 
     #[error("No embeddings found for user")]

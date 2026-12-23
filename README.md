@@ -832,7 +832,7 @@ A dark frame is worse than useless: histogram equalisation stretches its narrow
 range across the full scale and turns sensor noise into a high-contrast grey
 field, which is what a flickering preview is showing you.
 
-### "is not a built-in camera" or "no built-in infrared camera found"
+### "is not a built-in camera"
 
 authFace uses only a camera on a USB port that the computer's firmware marks as
 built in. Otherwise somebody could plug in a device that sends saved pictures of

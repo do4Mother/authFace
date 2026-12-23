@@ -3,6 +3,7 @@ use nix::sys::stat::Mode;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use libc::{c_void, mmap, munmap, pollfd, PROT_READ, MAP_SHARED, MAP_FAILED, POLLIN};
 use anyhow::Result;
+use crate::error::FaceAuthError;
 use crate::illuminator::{sysfs_interface, Illuminator};
 use crate::trust;
 use std::time::{Duration, Instant};
@@ -414,7 +415,11 @@ impl Drop for Camera {
 fn ioctl(fd: i32, request: u64, arg: *mut c_void) -> Result<i32> {
     let ret = unsafe { libc::ioctl(fd, request as libc::Ioctl, arg) };
     if ret < 0 {
-        Err(anyhow::anyhow!("ioctl failed: {}", std::io::Error::last_os_error()))
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EBUSY) {
+            return Err(FaceAuthError::CameraBusy.into());
+        }
+        Err(anyhow::anyhow!("ioctl failed: {error}"))
     } else {
         Ok(ret)
     }
@@ -450,7 +455,7 @@ pub fn name_suggests_ir(name: &str) -> bool {
         })
 }
 
-/// Enumerate IR capture devices, best candidate first.
+/// List usable IR capture devices, best candidate first.
 ///
 /// UVC cameras commonly expose several `/dev/videoN` nodes under one name —
 /// typically a capture node followed by a metadata node that accepts no
@@ -458,6 +463,49 @@ pub fn name_suggests_ir(name: &str) -> bool {
 /// device before being offered, and to skip cameras that are not built in unless
 /// `allow_external` is set.
 pub fn enumerate_ir_cameras(allow_external: bool) -> Vec<(String, String)> {
+    ir_devices()
+        .into_iter()
+        .filter(|(path, _)| open_trusted([path.clone()], allow_external).is_ok())
+        .collect()
+}
+
+/// Open the first of `paths` that is an IR capture device and built in, or any
+/// IR capture device if `allow_external` is set.
+pub fn open_trusted(
+    paths: impl IntoIterator<Item = String>,
+    allow_external: bool,
+) -> Result<(String, Camera)> {
+    first_trusted(paths, allow_external, |path| {
+        // Enforces the GREY pixel format and sane geometry.
+        let camera = Camera::open(path)?;
+        let built_in = camera.is_built_in();
+        Ok((camera, built_in))
+    })
+}
+
+/// `open` returns a camera and whether it is built in.
+fn first_trusted<C>(
+    paths: impl IntoIterator<Item = String>,
+    allow_external: bool,
+    open: impl Fn(&str) -> Result<(C, bool)>,
+) -> Result<(String, C)> {
+    let (mut busy, mut external, mut failure) = (None, None, None);
+    for path in paths {
+        match open(&path) {
+            Ok((camera, built_in)) if built_in || allow_external => return Ok((path, camera)),
+            Ok(_) => external = external.or(Some(FaceAuthError::ExternalCamera { device: path }.into())),
+            Err(e) if matches!(e.downcast_ref(), Some(FaceAuthError::CameraBusy)) => busy = Some(e),
+            Err(e) => failure = failure.or(Some(e)),
+        }
+    }
+    // Busy comes first: it passes, and advice to accept external cameras would
+    // not help. Plain failures come last, because metadata nodes always fail.
+    Err(busy.or(external).or(failure).unwrap_or_else(|| FaceAuthError::NoCamera.into()))
+}
+
+/// Paths and names of everything that calls itself an IR camera, lowest number
+/// first.
+pub fn ir_devices() -> Vec<(String, String)> {
     let base = std::path::Path::new("/sys/class/video4linux");
     let mut candidates: Vec<(String, String)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(base) {
@@ -485,14 +533,6 @@ pub fn enumerate_ir_cameras(allow_external: bool) -> Vec<(String, String)> {
         )
     });
     candidates
-        .into_iter()
-        .filter(|(path, _)| opens_as_trusted(path, allow_external))
-        .collect()
-}
-
-fn opens_as_trusted(path: &str, allow_external: bool) -> bool {
-    // Camera::open enforces the GREY pixel format and sane geometry.
-    Camera::open(path).is_ok_and(|cam| allow_external || cam.is_built_in())
 }
 
 pub fn detect_ir_camera(allow_external: bool) -> Option<String> {
@@ -528,12 +568,67 @@ pub fn is_ir_capture_device(path: &str, allow_external: bool) -> bool {
         return false;
     }
 
-    opens_as_trusted(path, allow_external)
+    open_trusted([path.to_string()], allow_external).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens nothing: `built-in`, `external`, `busy` and `broken` are what the
+    /// device after the slash does.
+    fn choose(paths: &[&str], allow_external: bool) -> std::result::Result<String, String> {
+        first_trusted(paths.iter().map(|p| p.to_string()), allow_external, |path| {
+            match path.rsplit('/').next().unwrap() {
+                "built-in" => Ok(((), true)),
+                "external" => Ok(((), false)),
+                "busy" => Err(FaceAuthError::CameraBusy.into()),
+                _ => Err(anyhow::anyhow!("ioctl failed")),
+            }
+        })
+        .map(|(path, ())| path)
+        .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_plugged_in_camera_is_passed_over() {
+        assert_eq!(choose(&["0/external", "2/built-in"], false).unwrap(), "2/built-in");
+        assert_eq!(choose(&["0/external", "2/built-in"], true).unwrap(), "0/external");
+    }
+
+    #[test]
+    fn only_a_plugged_in_camera_is_refused() {
+        // The second one is its metadata node, which never opens.
+        let error = choose(&["0/external", "1/broken"], false).unwrap_err();
+        assert!(error.contains("0/external is not a built-in camera"), "{error}");
+        assert_eq!(choose(&["0/external"], true).unwrap(), "0/external");
+    }
+
+    /// Advice to accept other cameras would not help, and would weaken security.
+    #[test]
+    fn a_busy_camera_is_not_called_missing() {
+        for paths in [&["2/busy", "3/broken"][..], &["0/external", "2/busy"]] {
+            let error = choose(paths, false).unwrap_err();
+            assert!(error.contains("in use"), "{error}");
+            assert!(!error.contains("allow_external_camera"), "{error}");
+        }
+    }
+
+    #[test]
+    fn other_failures_say_why() {
+        assert_eq!(choose(&["2/broken"], false).unwrap_err(), "ioctl failed");
+        let error = choose(&[], false).unwrap_err();
+        assert_eq!(error, "no infrared camera found");
+    }
+
+    #[test]
+    #[ignore = "needs a built-in infrared camera"]
+    fn a_camera_in_use_is_reported_as_busy() {
+        let config = crate::FaceAuthConfig::default();
+        let _in_use = config.open_camera().unwrap();
+        let error = config.open_camera().err().expect("must be refused");
+        assert!(matches!(error.downcast_ref(), Some(FaceAuthError::CameraBusy)), "{error:#}");
+    }
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 

@@ -1,5 +1,4 @@
-use crate::capture::Camera;
-use crate::error::FaceAuthError;
+use crate::capture::{ir_devices, open_trusted, Camera};
 use crate::user;
 use anyhow::{bail, Context, Result};
 use config::{Config, Environment, File};
@@ -212,15 +211,12 @@ impl FaceAuthConfig {
         Ok(())
     }
 
-    fn find_device(&self) -> Option<String> {
+    /// The camera to use, for display.
+    pub fn device(&self) -> String {
         self.device
             .clone()
             .or_else(|| crate::capture::detect_ir_camera(self.allow_external_camera()))
-    }
-
-    /// The camera to use, for display.
-    pub fn device(&self) -> String {
-        self.find_device().unwrap_or_else(|| "none found".to_string())
+            .unwrap_or_else(|| "none found".to_string())
     }
 
     pub fn allow_external_camera(&self) -> bool {
@@ -232,12 +228,11 @@ impl FaceAuthConfig {
     /// A device named in the configuration is checked as well: device numbers
     /// change, and a plugged-in camera can end up with that of the built-in one.
     pub fn open_camera(&self) -> Result<Camera> {
-        let device = self.find_device().ok_or(FaceAuthError::NoCamera)?;
-        let camera = Camera::open(&device)?;
-        if !self.allow_external_camera() && !camera.is_built_in() {
-            return Err(FaceAuthError::ExternalCamera { device }.into());
-        }
-        Ok(camera)
+        let paths = match &self.device {
+            Some(device) => vec![device.clone()],
+            None => ir_devices().into_iter().map(|(path, _)| path).collect(),
+        };
+        open_trusted(paths, self.allow_external_camera()).map(|(_, camera)| camera)
     }
 
     pub fn threshold(&self) -> f32 {
