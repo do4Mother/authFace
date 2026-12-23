@@ -23,12 +23,13 @@ const STRAIGHT_FIRST: usize = 6;
 const ENOUGH_DIRECTIONS: usize = 5;
 
 /// How far the nose moves for a direction to count, in the units of
-/// [`nose_position`]. It shifts less when the head goes up.
-const SIDEWAYS: f32 = 0.08;
-const UP: f32 = 0.04;
-const DOWN: f32 = 0.07;
+/// [`nose_position`]. Comfortable turns on the reference laptop reached 0.75 to the
+/// right, 0.55 to the left, 0.33 up and 0.18 down.
+const SIDEWAYS: f32 = 0.12;
+const UP: f32 = 0.08;
+const DOWN: f32 = 0.06;
 /// Times the limit above. Pictures from further round are not saved.
-const FAR: f32 = 4.0;
+const FAR: f32 = 5.0;
 /// Times the limit above. There the page shows the head as fully turned.
 const FULLY_TURNED: f32 = 1.5;
 /// The nose of somebody looking at the camera is about in the middle.
@@ -243,6 +244,10 @@ impl Guide {
             return self.problem(Problem::TurnedTooFar);
         }
         if !self.matches(&self.straight, &embedding) {
+            // From the side even the right face may not match. It is not saved either way.
+            if turn > FULLY_TURNED {
+                return self.problem(Problem::TurnedTooFar);
+            }
             return self.stranger(Failure::SomeoneElse);
         }
         self.strangers = 0;
@@ -307,7 +312,7 @@ impl Guide {
 }
 
 /// Faces narrower than this share of the picture's height are too far away.
-const SMALLEST_FACE: f32 = 0.2;
+const SMALLEST_FACE: f32 = 0.17;
 
 /// Side and left edge of the middle of the picture, the part that is shown.
 fn shown_square(width: u32, height: u32) -> (u32, u32) {
@@ -589,6 +594,34 @@ mod tests {
         for embedding in saved(s.turns(7)) {
             assert!(embedding[0] > 0.9, "saved a stranger: {embedding:?}");
         }
+    }
+
+    #[test]
+    fn comfortable_turns_count() {
+        // Measured on the reference laptop: the nose of somebody looking straight, and
+        // on the way to a comfortable turn up, right, down and left.
+        let rest = (-0.05, 0.02);
+        for (direction, x, y) in [(0, -0.04, -0.12), (2, -0.35, 0.0), (4, -0.06, 0.18), (6, 0.45, 0.04)] {
+            let mut s = Session::new();
+            s.sees_again(STRAIGHT_FIRST, || face(ME, rest.0, rest.1));
+            // Small movements are not a turn.
+            s.sees_again(5, || face(ME, rest.0 + 0.03, rest.1 - 0.02));
+            assert_eq!(s.guide.state().done, [false; 8]);
+            s.sees_again(PER_DIRECTION, || face(ME, x, y));
+            assert_eq!(s.guide.state().problem, None, "{direction}");
+            assert_eq!(s.guide.state().done.iter().position(|d| *d), Some(direction));
+        }
+    }
+
+    #[test]
+    fn a_face_that_is_hard_to_recognise_from_the_side_does_not_end_it() {
+        let mut s = Session::new();
+        s.looks_straight();
+        let (x, y) = turned(2, FAR * 0.9);
+        let next = s.sees_again(3 * STRANGER_LIMIT, || face(STRANGER, x, y));
+        assert_eq!(next, Next::Continue);
+        assert_eq!(s.guide.state().problem, Some(Problem::TurnedTooFar));
+        assert_eq!(s.guide.state().done, [false; 8]);
     }
 
     #[test]
