@@ -5,6 +5,7 @@ pub mod detector;
 pub mod error;
 mod illuminator;
 pub mod inference;
+pub mod limit;
 pub mod preprocess;
 pub mod storage;
 pub mod trust;
@@ -18,9 +19,11 @@ pub use crate::config::FaceAuthConfig;
 use crate::detector::{assess_frame, FaceDetector, FrameQuality};
 use crate::error::FaceAuthError;
 use crate::inference::FaceEncoder;
+use crate::limit::{Attempt, ScanLimit};
 use crate::storage::EmbeddingStore;
 use crate::verify::verify_embedding;
 use anyhow::Result;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Progress reporting for the interactive enrolment paths.
@@ -42,6 +45,7 @@ pub struct FaceAuth {
     config: FaceAuthConfig,
     encoder: FaceEncoder,
     detector: FaceDetector,
+    limit: Option<ScanLimit>,
 }
 
 impl FaceAuth {
@@ -49,7 +53,21 @@ impl FaceAuth {
         config.validate()?;
         let encoder = FaceEncoder::new(&config.model_path())?;
         let detector = FaceDetector::new(&config.detector_model_path(), config.detector_threshold())?;
-        Ok(Self { config, encoder, detector })
+        Ok(Self { config, encoder, detector, limit: None })
+    }
+
+    /// For letting `user` in: scans count towards the limit on failed ones.
+    ///
+    /// Fails before loading the models if face unlock is paused, since KDE keeps
+    /// asking for as long as its password box is showing.
+    pub fn for_login(config: FaceAuthConfig, user: &str) -> Result<Self> {
+        Self::with_limit(config, user, Path::new(limit::LIMIT_DIR))
+    }
+
+    fn with_limit(config: FaceAuthConfig, user: &str, dir: &Path) -> Result<Self> {
+        let limit = ScanLimit::new(dir, user)?;
+        limit.check(limit::now()?)?;
+        Ok(Self { limit: Some(limit), ..Self::new(config)? })
     }
 
     pub fn config(&self) -> &FaceAuthConfig {
@@ -93,6 +111,27 @@ impl FaceAuth {
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
 
+        // Again, because another scan may have failed in the meantime.
+        if let Some(limit) = &self.limit {
+            limit.check(limit::now()?)?;
+        }
+        // Taken out while the scan runs, because `embed` needs all of `self`.
+        let limit = self.limit.take();
+        let result = self.scan(&store, limit.as_ref(), duration_ms, interval_ms, stop);
+        self.limit = limit;
+        result
+    }
+
+    fn scan(
+        &mut self,
+        store: &EmbeddingStore,
+        limit: Option<&ScanLimit>,
+        duration_ms: u64,
+        interval_ms: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<bool>> {
+        let t0 = Instant::now();
+        let mut attempt = Attempt::new(limit);
         let mut cam = self.config.open_camera()?;
         tracing::debug!(elapsed = ?t0.elapsed(), "camera open");
 
@@ -163,7 +202,13 @@ impl FaceAuth {
                 continue;
             };
 
-            if verify_embedding(&embedding, &store, self.config.threshold())? {
+            let matched = verify_embedding(&embedding, store, self.config.threshold())?;
+            match attempt.judged(matched, limit::now()?) {
+                Ok(()) => {}
+                Err(e) if matched => tracing::warn!("cannot clear the failed scans: {e:#}"),
+                Err(e) => return Err(e.context("cannot count a failed scan")),
+            }
+            if matched {
                 tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
                 return Ok(Some(true));
             }
@@ -317,6 +362,26 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    #[test]
+    fn a_paused_account_is_refused_before_loading_models() {
+        let dir = std::env::temp_dir().join(format!("authface-paused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = || FaceAuthConfig {
+            model_path: Some("/nonexistent/encoder.onnx".to_string()),
+            detector_model_path: Some("/nonexistent/detector.onnx".to_string()),
+            ..FaceAuthConfig::default()
+        };
+        let error = || FaceAuth::with_limit(config(), "anna", &dir).err().unwrap();
+        assert!(error().to_string().contains("not found"), "{}", error());
+
+        let limit = limit::ScanLimit::new(&dir, "anna").unwrap();
+        for _ in 0..limit::MAX_FAILURES {
+            limit.failed(limit::now().unwrap()).unwrap();
+        }
+        assert!(matches!(error().downcast_ref(), Some(FaceAuthError::Paused { .. })), "{}", error());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `portrait.png` next to the models: any picture of one face, such as the
     /// public-domain astronaut of scikit-image. Shown 340 pixels high.
     fn portrait_in_a_room(dir: &str, room: impl Fn(u32, u32) -> u8) -> IrFrame {
@@ -348,6 +413,7 @@ mod tests {
             config: FaceAuthConfig::default(),
             encoder: FaceEncoder::new(&format!("{dir}/w600k_mbf.onnx")).unwrap(),
             detector: FaceDetector::new(&format!("{dir}/det_500m.onnx"), 0.5).unwrap(),
+            limit: None,
         };
         let dark = portrait_in_a_room(&dir, |_, _| 10);
         let bright = portrait_in_a_room(&dir, |x, y| if (x / 40 + y / 40) % 2 == 0 { 230 } else { 90 });

@@ -29,6 +29,12 @@ with a security pass over the whole tree.
   `/etc/face-auth.toml` lifts this, for external cameras and for computers whose
   firmware does not describe its ports.
 
+- **Face unlock pauses after 5 failed scans in a row.** A face that did not match
+  could try again without limit. Now only the password works until 10 minutes after
+  the last failure. One count per account covers the lock screen, login managers and
+  `sudo`. A scan counts from its first picture of a wrong face, so cancelling it
+  does not help. If the count cannot be read or written, faces are refused.
+
 Three issues combined into a local privilege escalation on a deployed system.
 
 - **Face templates are no longer writable by unprivileged users.**

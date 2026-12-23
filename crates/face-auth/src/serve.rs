@@ -218,7 +218,7 @@ fn scan(name: &str, stop: &dyn Fn() -> bool) -> ScanResult {
     };
     let config = FaceAuthConfig::load_for_auth(name).map_err(|e| format!("config error: {e:#}"))?;
     let (window, interval) = (config.scan_duration_ms(), config.scan_interval_ms());
-    let mut auth = FaceAuth::new(config).map_err(|e| format!("init error: {e:#}"))?;
+    let mut auth = FaceAuth::for_login(config, name).map_err(|e| format!("init error: {e:#}"))?;
     auth.authenticate_scan_until(name, window, interval, stop)
         .map_err(|e| format!("{e:#}"))
 }

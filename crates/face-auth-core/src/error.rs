@@ -26,6 +26,14 @@ pub enum FaceAuthError {
     )]
     ExternalCamera { device: String },
 
+    #[error(
+        "face unlock is paused after 5 failed scans; use the password, or wait {minutes} min"
+    )]
+    Paused { minutes: u64 },
+
+    #[error("cannot read {path}; use the password, and delete that file with sudo")]
+    DamagedLimit { path: String },
+
     #[error("Camera busy")]
     CameraBusy,
 

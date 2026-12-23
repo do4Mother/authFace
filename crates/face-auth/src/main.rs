@@ -214,9 +214,9 @@ fn main() {
     let scan_duration = config.scan_duration_ms();
     let scan_interval = config.scan_interval_ms();
 
-    let mut auth = match FaceAuth::new(config) {
+    let mut auth = match FaceAuth::for_login(config, &info.name) {
         Ok(a) => a,
-        Err(e) => fail_setup(&format!("init error: {e}")),
+        Err(e) => fail_setup(&format!("init error: {e:#}")),
     };
 
     tracing::debug!(
@@ -243,7 +243,7 @@ fn main() {
         }
         Err(e) => {
             write_status(&info, STATUS_FAIL);
-            fail_setup(&format!("face authentication error: {e}"));
+            fail_setup(&format!("face authentication error: {e:#}"));
         }
     }
 }

@@ -576,6 +576,7 @@ Ignore the wording: it is your face that is scanned.
 | Key press or mouse movement shows the password box | A scan starts by itself |
 | Face matches | The screen unlocks |
 | No match | KDE starts another scan while the password box is showing |
+| 5 scans in a row saw a face that did not match | Password only, until 10 minutes after the last of them |
 | Password typed at any time | Works as before; a running scan does not delay it |
 | Password box fades out, or the screen is unlocked by password | The scan stops and the camera and its infrared light go off |
 | No enrolled face, no camera, or an authFace error | Password only, no error on the lock screen, reason in the journal |
@@ -723,7 +724,7 @@ face-auth (static binary)
 |---|---|---|---|
 | 0 | Match | Authenticated | Authenticated |
 | 1 | The scan finished without a match | Password prompt | Rejected, try again |
-| 2 | Setup error (camera, model, config, no enrolled face) or declined remote session | Password prompt | Rejected, or the password check if the account is not known to have a password |
+| 2 | Setup error (camera, model, config, no enrolled face), a pause after 5 failed scans, or declined remote session | Password prompt | Rejected, or the password check if the account is not known to have a password |
 
 ## Model
 
@@ -845,6 +846,20 @@ allow_external_camera = true
 With this setting, anyone who can plug something in can try a fake camera.
 `detect-camera`, below, shows what the firmware says.
 
+### "face unlock is paused after 5 failed scans"
+
+After 5 scans in a row that saw a face but no match, faces are refused and the camera
+stays off until 10 minutes after the last failure. Your password works throughout.
+The lock screen, login managers and `sudo` share one count per account. A scan that
+sees no face does not count, but one that is cancelled after a wrong face does. A
+match or a restart clears the count, a password does not. To clear it by hand:
+
+```bash
+sudo rm /run/face-auth/<user>.failures
+```
+
+`face-auth --verify` is neither limited nor counted.
+
 ### Which camera will it use?
 
 ```bash
@@ -907,11 +922,9 @@ A user config may only make matching *stricter*. To loosen it, lower
 - **The camera check trusts the firmware and the case.** A camera is accepted if the
   firmware says that its USB port is built in. Replacing the camera inside the
   laptop is not noticed.
-- **No rate limiting or lockout for face scans.** Every prompt allows a fresh
-  scan window, and a face that does not match is not counted as a failed
-  attempt. PAM's own `pam_faildelay`/`pam_tally2` are not wired up. For login
-  managers and the KDE lock screen, an account already locked by `pam_faillock` is
-  refused before the scan.
+- **The scan limit slows guessing down, it does not end it.** Five more scans are
+  possible every 10 minutes, and a restart clears the count. Where other people
+  often sit in view of the lock screen, they can use up the scans.
 - **`sufficient` bypasses the rest of the auth stack** (sudo, GDM and swaylock;
   for login managers a match skips only `system-login`). A successful match
   satisfies authentication outright; any other `auth` module below the
