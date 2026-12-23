@@ -320,7 +320,7 @@ narrowing overlay:
 | `threshold`, `detector_threshold` | Honoured only if **>= the system value**. A lower number is ignored. |
 | `device` | Honoured only if the path is a real, built-in IR capture device on this machine (IR-looking sysfs name, opens as GREY). |
 | `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. Login managers and the KDE lock screen need `scan_duration_ms` of 10000 or less, and the lock screen at least 2000. |
-| `model_path`, `detector_model_path`, `embeddings_dir`, `allow_external_camera` | **Ignored** — system policy only. |
+| `model_path`, `detector_model_path`, `embeddings_dir`, `allow_external_camera`, `liveness` | **Ignored** — system policy only. |
 
 This is what stops code running as you — which does not know your password —
 from writing a permissive `~/.config/face-auth.toml` and turning your next
@@ -862,6 +862,29 @@ sudo rm /run/face-auth/<user>.failures
 ```
 
 `face-auth --verify` is neither limited nor counted.
+
+### Trying out the head movement check
+
+A nose shifts relative to the eyes and mouth when a head turns, but hardly on a flat
+photo. authFace can measure this, to find out whether it could become a check against
+photos. **It does not protect against anything yet.** To collect measurements, set
+this in `/etc/face-auth.toml`:
+
+```toml
+liveness = "log"
+```
+
+The KDE lock screen then unlocks as usual, and the camera and its infrared light stay
+on for up to 5 seconds more. If you lock the screen again within that time, the next
+scan waits for it. `sudo` and login managers are not measured. To see the results:
+
+```bash
+sudo journalctl -u 'face-auth@*' | grep "movement check"
+```
+
+They are numbers only; no picture is kept. By calculation, a flat photo reaches at
+most half the pass mark when it is tilted up to 45 degrees, but one that is strongly
+bent and tilted can pass. No real infrared print has been tried.
 
 ### Which camera will it use?
 

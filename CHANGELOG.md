@@ -39,6 +39,12 @@ with a security pass over the whole tree.
   The pause has been tested automatically, but not yet with another person at the
   lock screen.
 
+- **A head movement check can be measured, but does not protect yet.** With
+  `liveness = "log"` in `/etc/face-auth.toml`, the journal says after each unlock at
+  the KDE lock screen whether the user's nose moved like that of a solid face. The
+  camera stays on for up to 5 seconds after the unlock. Who is let in does not change.
+  Off by default.
+
 Three issues combined into a local privilege escalation on a deployed system.
 
 - **Face templates are no longer writable by unprivileged users.**

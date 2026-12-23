@@ -6,23 +6,27 @@ pub mod error;
 mod illuminator;
 pub mod inference;
 pub mod limit;
+pub mod liveness;
 pub mod preprocess;
 pub mod storage;
 pub mod trust;
 pub mod user;
 pub mod verify;
 
-use crate::align::align_face;
+use crate::align::{align_face, Landmarks};
 use crate::capture::IrFrame;
 pub use crate::capture::Camera;
 pub use crate::config::FaceAuthConfig;
+use crate::config::Liveness;
 use crate::detector::{assess_frame, FaceDetector, FrameQuality};
 use crate::error::FaceAuthError;
 use crate::inference::FaceEncoder;
 use crate::limit::{Attempt, ScanLimit};
+use crate::liveness::Movement;
 use crate::storage::EmbeddingStore;
 use crate::verify::verify_embedding;
 use anyhow::Result;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -39,6 +43,25 @@ pub enum EnrollProgress {
     NoContent,
     NoFace,
     Captured { captured: usize, wanted: usize },
+}
+
+/// After a match, with `liveness = "log"`.
+const MEASURE_AFTER_MATCH: Duration = Duration::from_secs(5);
+/// From the start of the scan. The lock screen service has 15 seconds in all, of
+/// which it may spend 6 waiting for the scan before this one.
+const MEASURE_LIMIT: Duration = Duration::from_secs(8);
+
+/// What the check for a solid face saw during an unlock. Times are from the start
+/// of the scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measurement {
+    pub matched_after: Duration,
+    /// `None` if the check would not have passed.
+    pub passed_after: Option<Duration>,
+    pub moved: f32,
+    /// Those with a matching face.
+    pub pictures: u32,
+    pub restarts: u32,
 }
 
 pub struct FaceAuth {
@@ -75,7 +98,8 @@ impl FaceAuth {
     }
 
     fn embed(&mut self, frame: &IrFrame) -> Result<Option<Vec<f32>>> {
-        embed(&mut self.encoder, &mut self.detector, frame)
+        let found = embed(&mut self.encoder, &mut self.detector, frame)?;
+        Ok(found.map(|(embedding, _)| embedding))
     }
 
     /// Keep capturing until a frame matches or the scan window closes.
@@ -98,6 +122,35 @@ impl FaceAuth {
         interval_ms: u64,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<bool>> {
+        self.scan(user, duration_ms, interval_ms, stop, None).map(|(matched, _)| matched)
+    }
+
+    /// Like [`FaceAuth::authenticate_scan_until`], but with `liveness = "log"` it
+    /// goes on after a match, to measure how the head moves.
+    ///
+    /// `on_match` is called first and has to let the user in, because this returns
+    /// seconds later. From then on only `stop_measuring` can end it early.
+    pub fn authenticate_scan_measured(
+        &mut self,
+        user: &str,
+        duration_ms: u64,
+        interval_ms: u64,
+        stop: &dyn Fn() -> bool,
+        on_match: &mut dyn FnMut(),
+        stop_measuring: &dyn Fn() -> bool,
+    ) -> Result<(Option<bool>, Option<Measurement>)> {
+        let measure = (self.config.liveness() == Liveness::Log).then_some((on_match, stop_measuring));
+        self.scan(user, duration_ms, interval_ms, stop, measure)
+    }
+
+    fn scan(
+        &mut self,
+        user: &str,
+        duration_ms: u64,
+        interval_ms: u64,
+        stop: &dyn Fn() -> bool,
+        measure: Option<(&mut dyn FnMut(), &dyn Fn() -> bool)>,
+    ) -> Result<(Option<bool>, Option<Measurement>)> {
         let t0 = Instant::now();
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
@@ -109,12 +162,48 @@ impl FaceAuth {
 
         let (timeout, threshold) = (self.config.capture_timeout_ms(), self.config.threshold());
         let (encoder, detector) = (&mut self.encoder, &mut self.detector);
-        let mut capture = || cam.capture_illuminated_frame_until(timeout, stop);
-        let mut judge = |frame: &IrFrame| match embed(encoder, detector, frame)? {
-            Some(embedding) => verify_embedding(&embedding, &store, threshold).map(Some),
-            None => Ok(None),
+        let start = Instant::now();
+        let movement = RefCell::new(Movement::default());
+        let pictures = Cell::new(0);
+        let mut judge = |frame: &IrFrame| {
+            let found = embed(encoder, detector, frame)?;
+            let mut movement = movement.borrow_mut();
+            let Some((embedding, landmarks)) = found else {
+                movement.interrupted();
+                return Ok(None);
+            };
+            let matched = verify_embedding(&embedding, &store, threshold)?;
+            if matched {
+                movement.matched(&landmarks, start.elapsed());
+                pictures.set(pictures.get() + 1);
+            } else {
+                movement.interrupted();
+            }
+            Ok(Some(matched))
         };
-        scan_pictures(attempt, duration_ms, interval_ms, stop, &mut capture, &mut judge)
+        let mut capture = || cam.capture_illuminated_frame_until(timeout, stop);
+        let matched =
+            scan_pictures(attempt, duration_ms, interval_ms, stop, &mut capture, &mut judge)?;
+        let (Some(true), Some((on_match, stop_measuring))) = (matched, measure) else {
+            return Ok((matched, None));
+        };
+
+        on_match();
+        let matched_at = Instant::now();
+        // Not `stop`: whoever asked for the scan has the answer and leaves.
+        let stop = || stop_measuring() || movement.borrow().passed_after().is_some();
+        let mut capture = || cam.capture_illuminated_frame_until(timeout, &stop);
+        keep_measuring(measure_until(start, matched_at), &stop, &mut capture, &mut judge);
+
+        let movement = movement.borrow();
+        let measurement = Measurement {
+            matched_after: matched_at - start,
+            passed_after: movement.passed_after(),
+            moved: movement.moved(),
+            pictures: pictures.get(),
+            restarts: movement.restarts(),
+        };
+        Ok((matched, Some(measurement)))
     }
 
     fn capture_embeddings(
@@ -251,7 +340,8 @@ fn close_window(frames_captured: usize, last_error: Option<anyhow::Error>) -> Re
     }
 }
 
-/// The embedding of the largest face in `frame`, or `None` without a face.
+/// The embedding of the largest face in `frame` and where its landmarks are, or
+/// `None` without a face.
 ///
 /// Enrolment and authentication both use this, so that they always compare the
 /// same thing: the straightened face, and nothing of the room.
@@ -259,13 +349,37 @@ fn embed(
     encoder: &mut FaceEncoder,
     detector: &mut FaceDetector,
     frame: &IrFrame,
-) -> Result<Option<Vec<f32>>> {
+) -> Result<Option<(Vec<f32>, Landmarks)>> {
     let Some(face) = detector.find_face(frame)? else {
         return Ok(None);
     };
     let crop = align_face(frame, &face.landmarks)?;
     let input = crate::preprocess::preprocess_ir_frame(&crop)?;
-    Ok(Some(encoder.encode(input.view())?))
+    Ok(Some((encoder.encode(input.view())?, face.landmarks)))
+}
+
+fn measure_until(start: Instant, matched_at: Instant) -> Instant {
+    (matched_at + MEASURE_AFTER_MATCH).min(start + MEASURE_LIMIT)
+}
+
+/// Show `judge` more pictures after the decision. Its answers and any error are
+/// dropped, because nobody may be let in or refused by what happens here.
+fn keep_measuring(
+    until: Instant,
+    stop: &dyn Fn() -> bool,
+    capture: &mut dyn FnMut() -> Result<IrFrame>,
+    judge: &mut dyn FnMut(&IrFrame) -> Result<Option<bool>>,
+) {
+    while !stop() && Instant::now() < until {
+        let judged = capture().and_then(|frame| match assess_frame(&frame) {
+            FrameQuality::Ok => judge(&frame),
+            _ => Ok(None),
+        });
+        if let Err(e) = judged {
+            tracing::debug!("measuring ended: {e:#}");
+            return;
+        }
+    }
 }
 
 /// Judge pictures from `capture` until one matches or the window closes.
@@ -420,6 +534,35 @@ mod tests {
         let result =
             scan_pictures(attempt, 5000, 1, &|| false, &mut picture, &mut |_| answers.next().unwrap());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn measuring_ends_when_it_should() {
+        let soon = || Instant::now() + Duration::from_millis(50);
+        let far = Instant::now() + Duration::from_secs(60);
+        let seen = std::cell::Cell::new(0);
+        let count = &mut |_: &IrFrame| {
+            seen.set(seen.get() + 1);
+            Ok(Some(true))
+        };
+        // At the time limit, when told to stop, and once enough was seen.
+        keep_measuring(soon(), &|| false, &mut picture, count);
+        assert!(seen.get() > 0);
+        seen.set(0);
+        keep_measuring(far, &|| seen.get() == 3, &mut picture, count);
+        assert_eq!(seen.get(), 3);
+        // A fault ends it, and is nobody's business.
+        keep_measuring(far, &|| false, &mut || anyhow::bail!("unplugged"), count);
+        keep_measuring(far, &|| false, &mut picture, &mut |_| anyhow::bail!("broken"));
+    }
+
+    #[test]
+    fn measuring_is_limited_in_time() {
+        let start = Instant::now();
+        let end = |matched_ms| measure_until(start, start + Duration::from_millis(matched_ms));
+        assert_eq!(end(600), start + Duration::from_millis(5600));
+        assert_eq!(end(4900), start + Duration::from_millis(8000));
+        assert!(end(9000) <= start + Duration::from_millis(9000));
     }
 
     #[test]

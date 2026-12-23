@@ -12,8 +12,8 @@
 #                                   device present on this machine
 #   scan_duration_ms, scan_interval_ms, capture_timeout_ms
 #                                   honoured within built-in bounds
-#   model_path, detector_model_path, embeddings_dir, allow_external_camera
-#                                   ignored — system policy only
+#   model_path, detector_model_path, embeddings_dir, allow_external_camera,
+#   liveness                        ignored — system policy only
 #
 # FACE_AUTH_* environment variables affect face-enroll and the settings GUI.
 # They are ignored entirely during PAM authentication.
@@ -71,3 +71,11 @@ scan_duration_ms = 5000
 # camera and by inference, so it cannot spin. Raise it only to trade unlock
 # speed for CPU.
 scan_interval_ms = 0
+
+# Check for a solid face: "off" (default) or "log".
+#
+# This does NOT protect against photos yet. With "log", the lock screen unlocks as
+# usual, and the camera and its infrared light then stay on for up to 5 seconds. The
+# journal says how far your nose moved relative to your eyes and mouth, and whether
+# a future check would have accepted that. Numbers only, no pictures.
+# liveness = "log"

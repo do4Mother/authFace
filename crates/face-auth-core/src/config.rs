@@ -22,6 +22,17 @@ const SCAN_INTERVAL_RANGE: std::ops::RangeInclusive<u64> = 0..=5_000;
 
 const MAX_USER_CONFIG_SIZE: usize = 64 * 1024;
 
+/// The check for a solid face, see [`crate::liveness`].
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Liveness {
+    Off,
+    /// Measure after an unlock at the lock screen, and write it to the log.
+    Log,
+    /// Refused by [`FaceAuthConfig::validate`] until it exists.
+    On,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct FaceAuthConfig {
     pub device: Option<String>,
@@ -35,6 +46,7 @@ pub struct FaceAuthConfig {
     pub detector_threshold: Option<f32>,
     pub scan_duration_ms: Option<u64>,
     pub scan_interval_ms: Option<u64>,
+    pub liveness: Option<Liveness>,
 }
 
 impl Default for FaceAuthConfig {
@@ -50,6 +62,7 @@ impl Default for FaceAuthConfig {
             detector_threshold: Some(0.5),
             scan_duration_ms: Some(5000),
             scan_interval_ms: Some(0),
+            liveness: None,
         }
     }
 }
@@ -187,7 +200,7 @@ impl FaceAuthConfig {
             }
         }
 
-        // model_path, detector_model_path, embeddings_dir and
+        // model_path, detector_model_path, embeddings_dir, liveness and
         // allow_external_camera stay system policy: each decides what gets
         // compared against what.
     }
@@ -209,6 +222,9 @@ impl FaceAuthConfig {
         if !self.embeddings_dir().is_absolute() {
             bail!("embeddings_dir must be an absolute path");
         }
+        if self.liveness() == Liveness::On {
+            bail!("liveness = \"on\" is not available yet; use \"off\" or \"log\"");
+        }
         Ok(())
     }
 
@@ -218,6 +234,10 @@ impl FaceAuthConfig {
             .clone()
             .or_else(|| crate::capture::detect_ir_camera(self.allow_external_camera()))
             .unwrap_or_else(|| "none found".to_string())
+    }
+
+    pub fn liveness(&self) -> Liveness {
+        self.liveness.unwrap_or(Liveness::Off)
     }
 
     pub fn allow_external_camera(&self) -> bool {
@@ -365,6 +385,39 @@ mod tests {
         }
         let busy = system_baseline().explain(FaceAuthError::CameraBusy.into()).to_string();
         assert!(busy.contains("in use"), "{busy}");
+    }
+
+    #[test]
+    fn liveness_setting() {
+        let read = |text: &str| -> Result<FaceAuthConfig> {
+            let source = File::from_str(text, config::FileFormat::Toml);
+            let config: FaceAuthConfig =
+                Config::builder().add_source(source).build()?.try_deserialize()?;
+            config.validate()?;
+            Ok(config)
+        };
+        assert_eq!(read("threshold = 0.7").unwrap().liveness(), Liveness::Off);
+        assert_eq!(read("liveness = \"off\"").unwrap().liveness(), Liveness::Off);
+        assert_eq!(read("liveness = \"log\"").unwrap().liveness(), Liveness::Log);
+        // Nobody may believe that they are protected.
+        let error = read("liveness = \"on\"").unwrap_err().to_string();
+        assert!(error.contains("not available yet"), "{error}");
+        for other in ["\"yes\"", "\"\"", "true", "1"] {
+            assert!(read(&format!("liveness = {other}")).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn user_overlay_cannot_change_liveness() {
+        for (system, user) in [(None, Liveness::Log), (Some(Liveness::Log), Liveness::Off)] {
+            let mut cfg = FaceAuthConfig { liveness: system, ..FaceAuthConfig::default() };
+            let before = cfg.liveness();
+            cfg.apply_user_overlay(&FaceAuthConfig {
+                liveness: Some(user),
+                ..FaceAuthConfig::default()
+            });
+            assert_eq!(cfg.liveness(), before);
+        }
     }
 
     #[test]

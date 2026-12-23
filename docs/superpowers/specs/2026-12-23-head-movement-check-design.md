@@ -1,6 +1,6 @@
 # Head movement check
 
-Status: draft, waiting for approval
+Status: approved 2026-12-23, log-only stage
 
 ## Intent
 
@@ -56,8 +56,10 @@ means password only.
 
 1. Build the check with `"log"` and use it for normal unlocking. No separate test is
    needed.
+   Unlocks end at the first match, too soon to measure. So at the lock screen the
+   camera stays on for up to 5 seconds after the unlock, 8 in all.
 2. After about 20 unlocks, set the pass mark. It must be at least twice what any
-   simulated flat photo reaches, tilted up to 45 degrees or bent.
+   simulated flat photo reaches, tilted up to 45 degrees. That is 0.18.
 3. Switch to `"on"` only if at least 18 of the 20 would have passed within 8 seconds,
    and the user agrees. If not, stop and reconsider: no lower pass mark to make it fit.
 4. Try a real infrared print when there is one. Until then the README says that the
@@ -72,8 +74,9 @@ means password only.
 ## Non-goals
 
 - 3D masks, and replacing the camera inside the laptop.
-- Certainty about a photo that is bent back and forth while it is held up. It is
-  simulated and the result documented.
+- A photo that is bent and tilted. By calculation, bent as if round a cylinder of
+  8 cm radius and tilted up to 45 degrees each way, it reaches 0.28, as much as a real
+  head turned by 15 degrees. A mark that stops it would stop the user too.
 - Finding out why some scans take 5 seconds. The log from step 1 may show it.
 
 ## Approaches

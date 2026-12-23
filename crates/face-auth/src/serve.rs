@@ -5,9 +5,11 @@
 //! kernel says who it is, and logind whether that user is at this machine.
 
 use crate::protocol::Verdict;
-use face_auth_core::{user, FaceAuth, FaceAuthConfig};
+use face_auth_core::liveness::PASS_MARK;
+use face_auth_core::{user, FaceAuth, FaceAuthConfig, Measurement};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -55,23 +57,32 @@ pub fn run() -> i32 {
 }
 
 /// Scans for the user at the other end of `conn` if `active` allows it, and
-/// sends the verdict. `scan` is given a check for when to give up.
+/// sends the verdict. `scan` is given a check for when to give up, and a way to
+/// send its verdict before it returns. Only the first verdict is sent.
 pub fn answer(
     conn: &UnixStream,
     active: &dyn Fn(u32) -> bool,
-    scan: &mut dyn FnMut(u32, &dyn Fn() -> bool) -> Verdict,
+    scan: &mut dyn FnMut(u32, &dyn Fn() -> bool, &mut dyn FnMut(Verdict)) -> Verdict,
 ) {
     let stop = || TERMINATED.load(Ordering::Relaxed) || client_left(conn);
+    let mut sent = false;
+    let mut send = |verdict: Verdict| {
+        if !std::mem::replace(&mut sent, true) {
+            // Fails if the client has gone, and then nobody needs the answer.
+            let _ = (&*conn).write_all(&[verdict.to_byte()]);
+            // The client reads to the end.
+            let _ = conn.shutdown(Shutdown::Write);
+        }
+    };
     let verdict = match peer_uid(conn) {
-        Ok(uid) if active(uid) => scan(uid, &stop),
+        Ok(uid) if active(uid) => scan(uid, &stop, &mut send),
         Ok(_) => Verdict::NoVerdict,
         Err(e) => {
             log("unknown", &Err(format!("cannot identify the client: {e}")));
             Verdict::NoVerdict
         }
     };
-    // Fails if the client has gone, and then nobody needs the answer.
-    let _ = (&*conn).write_all(&[verdict.to_byte()]);
+    send(verdict);
 }
 
 /// Whether `loginctl show-session` describes the active, local session of `uid`.
@@ -197,20 +208,33 @@ fn loginctl(args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|e| format!("{LOGINCTL} {}: {e}", args[0]))
 }
 
-fn scan_and_log(uid: u32, stop: &dyn Fn() -> bool) -> Verdict {
-    let (name, result) = match user::lookup_uid(uid) {
-        Ok(info) => {
-            let result = scan(&info.name, stop);
-            (info.name, result)
+fn scan_and_log(
+    uid: u32,
+    stop: &dyn Fn() -> bool,
+    send: &mut dyn FnMut(Verdict),
+) -> Verdict {
+    let name = match user::lookup_uid(uid) {
+        Ok(info) => info.name,
+        Err(e) => {
+            log(&uid.to_string(), &Err(format!("{e:#}")));
+            return Verdict::NoVerdict;
         }
-        Err(e) => (uid.to_string(), Err(format!("{e:#}"))),
     };
-    log(&name, &result);
+    let mut logged = false;
+    let result = scan(&name, stop, &mut || {
+        send(Verdict::Match);
+        log(&name, &Ok(Some(true)));
+        logged = true;
+    });
+    if !logged {
+        log(&name, &result);
+    }
     verdict(&result)
 }
 
-/// The camera is closed again when this returns.
-fn scan(name: &str, stop: &dyn Fn() -> bool) -> ScanResult {
+/// The camera is closed again when this returns. That can be seconds after a match,
+/// and then `on_match` has been called.
+fn scan(name: &str, stop: &dyn Fn() -> bool, on_match: &mut dyn FnMut()) -> ScanResult {
     // Before the configuration, because choosing a camera opens it.
     let lock = lock(Path::new(LOCK_PATH), LOCK_PATIENCE, stop)?;
     let Some(_lock) = lock else {
@@ -219,8 +243,30 @@ fn scan(name: &str, stop: &dyn Fn() -> bool) -> ScanResult {
     let config = FaceAuthConfig::load_for_auth(name).map_err(|e| format!("config error: {e:#}"))?;
     let (window, interval) = (config.scan_duration_ms(), config.scan_interval_ms());
     let mut auth = FaceAuth::for_login(config, name).map_err(|e| format!("init error: {e:#}"))?;
-    auth.authenticate_scan_until(name, window, interval, stop)
-        .map_err(|e| format!("{e:#}"))
+    let terminated = || TERMINATED.load(Ordering::Relaxed);
+    let (matched, measured) = auth
+        .authenticate_scan_measured(name, window, interval, stop, on_match, &terminated)
+        .map_err(|e| format!("{e:#}"))?;
+    if let Some(measured) = measured {
+        let _ = writeln!(io::stderr(), "{}", measurement_line(name, &measured));
+    }
+    Ok(matched)
+}
+
+/// Numbers only. See `liveness` in the configuration.
+fn measurement_line(user: &str, measured: &Measurement) -> String {
+    let outcome = match measured.passed_after {
+        Some(after) => format!("would pass after {:.1} s", after.as_secs_f32()),
+        None => "would NOT pass".to_string(),
+    };
+    format!(
+        "movement check for user {user} (not used yet): {outcome}, nose moved {:.2} of {PASS_MARK:.2}, \
+         face matched after {:.1} s, {} pictures, {} restarts",
+        measured.moved,
+        measured.matched_after.as_secs_f32(),
+        measured.pictures,
+        measured.restarts,
+    )
 }
 
 /// Waits for the scan before this one, which may still be closing the camera.
@@ -282,7 +328,6 @@ fn journal_line(user: &str, result: &ScanResult) -> String {
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::net::Shutdown;
     use std::sync::{Mutex, PoisonError};
 
     /// SIGTERM reaches every `stop` in the process, so tests that look at one
@@ -308,7 +353,7 @@ mod tests {
         let (server, mut client) = UnixStream::pair().unwrap();
         client.write_all(b"root\n0\n").unwrap();
         let mut scanned = Vec::new();
-        answer(&server, &|uid| uid == own_uid(), &mut |uid, _| {
+        answer(&server, &|uid| uid == own_uid(), &mut |uid, _, _| {
             scanned.push(uid);
             Verdict::Match
         });
@@ -316,10 +361,27 @@ mod tests {
         assert_eq!(received(&server, &mut client), b"Y");
     }
 
+    /// The client reads to the end of the answer, so sending it is not enough.
+    #[test]
+    fn an_early_answer_does_not_wait_for_the_scan() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut early = Vec::new();
+        answer(&server, &|_| true, &mut |_, _, send| {
+            send(Verdict::Match);
+            client.read_to_end(&mut early).unwrap();
+            // Nothing that is found later may change it.
+            send(Verdict::NoMatch);
+            Verdict::NoVerdict
+        });
+        assert_eq!(early, b"Y");
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    }
+
     #[test]
     fn refuses_without_active_session() {
         let (server, mut client) = UnixStream::pair().unwrap();
-        answer(&server, &|_| false, &mut |_, _| panic!("scanned"));
+        answer(&server, &|_| false, &mut |_, _, _| panic!("scanned"));
         assert_eq!(received(&server, &mut client), b"E");
     }
 
@@ -331,7 +393,7 @@ mod tests {
         // Input from the client is ignored, not taken for a hangup.
         client.as_mut().unwrap().write_all(b"x").unwrap();
         let mut stopped = false;
-        answer(&server, &|_| true, &mut |_, stop| {
+        answer(&server, &|_| true, &mut |_, stop, _| {
             assert!(!stop());
             drop(client.take());
             let deadline = Instant::now() + Duration::from_millis(200);
@@ -350,7 +412,7 @@ mod tests {
         let (server, _client) = UnixStream::pair().unwrap();
         stop_on_sigterm().unwrap();
         let mut seen = Vec::new();
-        answer(&server, &|_| true, &mut |_, stop| {
+        answer(&server, &|_| true, &mut |_, stop, _| {
             seen.push(stop());
             // SAFETY: the handler installed above only sets a flag.
             unsafe { libc::raise(libc::SIGTERM) };
@@ -419,6 +481,24 @@ mod tests {
             line(Err("bad config\n  line 1".to_string())),
             "no face verdict for user alice: bad config   line 1"
         );
+    }
+
+    #[test]
+    fn measurement_lines() {
+        let mut measured = Measurement {
+            matched_after: Duration::from_millis(640),
+            passed_after: Some(Duration::from_millis(2310)),
+            moved: 0.213,
+            pictures: 17,
+            restarts: 1,
+        };
+        assert_eq!(
+            measurement_line("alice", &measured),
+            "movement check for user alice (not used yet): would pass after 2.3 s, \
+             nose moved 0.21 of 0.18, face matched after 0.6 s, 17 pictures, 1 restarts"
+        );
+        measured.passed_after = None;
+        assert!(measurement_line("alice", &measured).contains("would NOT pass, "));
     }
 
     #[test]
