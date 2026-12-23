@@ -33,7 +33,7 @@ ColumnLayout {
             // The window shows its own results.
             if (registering.visible)
                 return;
-            page.good = result === "match";
+            page.good = result === "match" || result === "registered";
             page.message = result === "cancelled" ? "" : Texts.result(result);
             page.Accessible.announce(page.message);
         }

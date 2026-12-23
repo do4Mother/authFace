@@ -8,10 +8,12 @@ const problems = {
     "several-faces": "Only one person can be in view",
     "too-far": "Move closer",
     "turned-too-far": "Turn back a little",
+    "not-straight": "Turn your face to the camera",
     "keep-moving": "Keep moving your head until the ring is full"
 };
 
 const results = {
+    "registered": "Your face is registered",
     "match": "This is you",
     "no-match": "Not recognised. Try again, or register your face again.",
     "someone-else": "This does not look like the same face. Start again.",
@@ -21,6 +23,8 @@ const results = {
     "cancelled": "Nothing was changed.",
     "not-allowed": "Nothing was changed.",
     "not-started": "This could not be started, or the password was wrong too often. Nothing was changed.",
+    "screen-locked": "The screen was locked, so nothing was changed.",
+    "unknown": "It is not certain that your face was saved. Use Test to check.",
     "not-registered": "No face is registered yet.",
     "outdated": "Your face was registered with an older version. Register it again.",
     "camera-busy": "Another program is using the camera. Close it and try again.",
@@ -29,10 +33,10 @@ const results = {
     "prompt-accepts-face": "The password prompt on this computer also accepts a face, so whoever passes for you could register themselves. Take face unlock out of the PAM file polkit-1 first."
 };
 
-const other = "Something went wrong, and nothing was changed. The system log has the details.";
+const other = "Something went wrong, and nothing was changed. Try again.";
 
 // Trying again right away can help only here.
-const worthAnotherTry = ["someone-else", "took-too-long", "camera-busy", "error"];
+const worthAnotherTry = ["someone-else", "took-too-long", "camera-busy", "screen-locked", "error"];
 
 function problem(word) {
     return word === "" ? "" : problems[word] ?? "";

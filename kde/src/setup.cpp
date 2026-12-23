@@ -111,7 +111,8 @@ void Setup::start(const QString &task)
 
 void Setup::stop()
 {
-    if (!m_process) {
+    // While it saves it is too late. It takes a moment, and then says how it went.
+    if (!m_process || m_state.stage == QLatin1String("saving")) {
         return;
     }
     letGo(m_process);
@@ -142,7 +143,9 @@ void Setup::done(int code)
         m_process = nullptr;
     }
     if (m_result.isEmpty()) {
-        if (!m_state.stage.isEmpty()) {
+        if (m_state.stage == QLatin1String("saving")) {
+            m_result = QStringLiteral("unknown");
+        } else if (!m_state.stage.isEmpty()) {
             // It had started, and ended without a word.
             m_result = QStringLiteral("error");
         } else {
@@ -199,6 +202,11 @@ void Setup::readLine(const QByteArray &line)
     if (line == "start") {
         m_state.stage = QStringLiteral("starting");
         Q_EMIT stateChanged();
+    } else if (line == "saving") {
+        // Once this is answered, nobody can cancel.
+        m_state.stage = QStringLiteral("saving");
+        m_process->write("save\n");
+        Q_EMIT stateChanged();
     } else if (words.first() == "picture" && words.size() == 2) {
         bool number = false;
         const int size = words[1].toInt(&number);
@@ -230,6 +238,6 @@ void Setup::broken()
 {
     letGo(m_process);
     m_process = nullptr;
-    m_result = QStringLiteral("error");
+    m_result = m_state.stage == QLatin1String("saving") ? QStringLiteral("unknown") : QStringLiteral("error");
     done(-1);
 }

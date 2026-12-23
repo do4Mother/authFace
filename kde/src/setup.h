@@ -18,7 +18,7 @@ class Setup : public QObject
     Q_PROPERTY(QString face READ face NOTIFY faceChanged)
     /// What runs: register, add, test, or empty.
     Q_PROPERTY(QString task READ task NOTIFY taskChanged)
-    /// Empty until the password was accepted, then starting, find, straight or circle.
+    /// Empty until the password was accepted, then starting, find, straight, circle or saving.
     Q_PROPERTY(QString stage READ stage NOTIFY stateChanged)
     Q_PROPERTY(QString problem READ problem NOTIFY stateChanged)
     Q_PROPERTY(qreal headX READ headX NOTIFY stateChanged)
@@ -46,6 +46,7 @@ public:
     Q_INVOKABLE void refresh();
     /// @p task is register, add or test. Does nothing while another one runs.
     Q_INVOKABLE void start(const QString &task);
+    /// Does nothing while it saves.
     Q_INVOKABLE void stop();
     Q_INVOKABLE void straightOnly();
     Q_INVOKABLE void finish();

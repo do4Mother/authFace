@@ -52,6 +52,8 @@ private Q_SLOTS:
         QTest::addColumn<QString>("expected");
         QTest::newRow("dismissed") << QStringLiteral("not-allowed");
         QTest::newRow("refused") << QStringLiteral("not-started");
+        QTest::newRow("saves") << QStringLiteral("registered");
+        QTest::newRow("dies-saving") << QStringLiteral("unknown");
         for (const char *name : {"crash", "silent", "garbage", "huge", "endless"}) {
             QTest::newRow(name) << QStringLiteral("error");
         }
@@ -135,6 +137,18 @@ private Q_SLOTS:
         if (!leave) {
             delete setup;
         }
+    }
+
+    void stoppingIsTooLateWhileItSaves()
+    {
+        Setup setup(pretend("saves"));
+        QSignalSpy ended(&setup, &Setup::ended);
+        setup.start(QStringLiteral("register"));
+        QTRY_COMPARE(setup.stage(), QStringLiteral("saving"));
+        setup.stop();
+        QCOMPARE(ended.size(), 0);
+        QVERIFY(ended.wait());
+        QCOMPARE(ended[0][1].toString(), QStringLiteral("registered"));
     }
 
     void stoppingClosesThePasswordPrompt()

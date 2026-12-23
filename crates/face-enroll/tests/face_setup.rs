@@ -107,6 +107,42 @@ fn registers_nothing_if_the_password_prompt_accepts_a_face() {
 }
 
 #[test]
+fn does_nothing_while_the_screen_is_locked() {
+    let me = uid();
+    // Stands in for loginctl. Nothing here says that the screen is open, so no test
+    // gets to the camera.
+    let loginctl = |session: &str| {
+        format!(
+            r#"mkdir /etc/pam.d/bin; PATH="/etc/pam.d/bin:$PATH"
+            printf '#!/bin/sh\ncase "$1" in show-user) echo 2 ;; *) {session} ;; esac\n' >/etc/pam.d/bin/loginctl
+            chmod +x /etc/pam.d/bin/loginctl"#
+        )
+    };
+    for (session, end) in [
+        ("echo Active=yes; echo LockedHint=yes", "screen-locked"),
+        ("echo Active=no; echo LockedHint=no", "screen-locked"),
+        ("exit 1", "error"),
+    ] {
+        for word in ["register", "add", "test"] {
+            let Some((code, out, err)) = run(&loginctl(session), &[word], Some(&me)) else { return };
+            assert_eq!((code, out), (Some(1), format!("start\nend {end}\n")), "{err}");
+        }
+    }
+}
+
+#[test]
+fn status_does_not_read_the_settings_of_the_user() {
+    let me = uid();
+    let before = r#"home="$(getent passwd "$CALLER" | cut -d: -f6)"
+        mount -t tmpfs tmpfs "$home"; mkdir -p "$home/.config"
+        echo 'secret line' >"$home/.config/face-auth.toml""#;
+    // The program is in the home directory here.
+    let copied = format!(r#"cp "$2" /etc/pam.d/program; {before}; set -- "$1" /etc/pam.d/program status; shift 0"#);
+    let Some((code, out, err)) = run(&copied, &["status"], Some(&me)) else { return };
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(0), "status none\n", ""));
+}
+
+#[test]
 fn the_password_rules_fit_the_program() {
     let policy = include_str!("../../../kde/com.github.pfalkingham.authface.policy");
     let actions: Vec<&str> = policy.split("<action id=").skip(1).collect();

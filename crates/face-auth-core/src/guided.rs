@@ -36,6 +36,8 @@ const STRAIGHT_NOSE: f32 = 0.15;
 
 /// This many pictures of somebody else in a row end it. One can be a bad picture.
 const STRANGER_LIMIT: usize = 5;
+/// This many failures of the camera in a row end it.
+const CAMERA_FAILURES: usize = 3;
 const HINT_AFTER: Duration = Duration::from_secs(8);
 pub const TIME_LIMIT: Duration = Duration::from_secs(90);
 
@@ -66,6 +68,8 @@ pub enum Problem {
     SeveralFaces,
     TooFar,
     TurnedTooFar,
+    /// Turned away while straight pictures are taken.
+    NotStraight,
     KeepMoving,
 }
 
@@ -200,8 +204,9 @@ impl Guide {
     }
 
     fn look_straight(&mut self, embedding: Vec<f32>, nose: [f32; 2], at: Duration) -> Next {
-        if nose[0].abs() > STRAIGHT_NOSE {
-            return Next::Continue;
+        // Somebody who cannot move the head may not be able to look straight either.
+        if !self.straight_only && nose[0].abs() > STRAIGHT_NOSE {
+            return self.problem(Problem::NotStraight);
         }
         let is_saved = self.saved.as_ref().is_none_or(|saved| self.matches(saved, &embedding));
         if !is_saved {
@@ -373,12 +378,15 @@ pub trait Screen {
     fn asked(&mut self) -> Option<Ask>;
     /// Nobody is watching any more, or the user cancelled.
     fn gone(&self) -> bool;
+    /// Asks once more, before saving. After a yes it is too late to cancel.
+    fn may_save(&mut self) -> bool;
 }
 
 /// A picture, or an error once the given check says to stop.
 type Capture<'a> = &'a mut dyn FnMut(&dyn Fn() -> bool) -> Result<IrFrame>;
 
-/// Goes on until the guide has finished or failed. Saves nothing itself.
+/// Goes on until the guide has finished or failed. Saves nothing itself, but when it
+/// has finished, the user can no longer cancel.
 pub fn run(
     mut guide: Guide,
     screen: &mut dyn Screen,
@@ -386,32 +394,50 @@ pub fn run(
     look: &mut dyn FnMut(&IrFrame) -> Result<Seen>,
     elapsed: &dyn Fn() -> Duration,
 ) -> Result<Next> {
-    loop {
+    let mut failures = 0;
+    let next = loop {
         while let Some(ask) = screen.asked() {
             match ask {
                 Ask::StraightOnly => guide.straight_only(),
                 Ask::Finish => {
                     let next = guide.finish();
-                    if next != Next::Continue && !screen.gone() {
-                        return Ok(next);
+                    if next != Next::Continue {
+                        return Ok(confirmed(next, screen));
                     }
                 }
             }
         }
         let frame = match capture(&|| screen.gone()) {
-            Err(_) if screen.gone() => return Ok(Next::Failed(Failure::Cancelled)),
-            frame => frame?,
+            Err(_) if screen.gone() => break Next::Failed(Failure::Cancelled),
+            Err(e) => {
+                failures += 1;
+                if failures >= CAMERA_FAILURES {
+                    return Err(e);
+                }
+                tracing::warn!("capture failed: {e:#}");
+                continue;
+            }
+            Ok(frame) => frame,
         };
+        failures = 0;
         screen.picture(&frame)?;
         let next = guide.picture(look(&frame)?, elapsed());
         screen.state(guide.state())?;
         if screen.gone() {
-            return Ok(Next::Failed(Failure::Cancelled));
+            break Next::Failed(Failure::Cancelled);
         }
         if next != Next::Continue {
-            return Ok(next);
+            break next;
         }
+    };
+    Ok(confirmed(next, screen))
+}
+
+fn confirmed(next: Next, screen: &mut dyn Screen) -> Next {
+    if matches!(next, Next::Finished(_)) && !screen.may_save() {
+        return Next::Failed(Failure::Cancelled);
     }
+    next
 }
 
 #[cfg(test)]
@@ -536,6 +562,15 @@ mod tests {
         let mut s = Session::new();
         s.sees_again(30, || face(ME, 0.3, 0.0));
         assert_eq!(s.guide.state().stage, Stage::Straight);
+        assert_eq!(s.guide.state().problem, Some(Problem::NotStraight));
+    }
+
+    #[test]
+    fn who_cannot_look_straight_can_still_register() {
+        let mut s = Session::new();
+        s.sees_again(5, || face(ME, 0.3, 0.0));
+        s.guide.straight_only();
+        assert_eq!(saved(s.sees_again(PICTURES, || face(ME, 0.3, 0.0))).len(), PICTURES);
     }
 
     #[test]
@@ -713,6 +748,8 @@ mod tests {
         asks: Vec<(usize, Ask)>,
         states: usize,
         gone_after: Option<usize>,
+        refuses: bool,
+        confirmed: usize,
     }
 
     impl Screen for Page {
@@ -729,6 +766,10 @@ mod tests {
         }
         fn gone(&self) -> bool {
             self.gone_after.is_some_and(|after| self.states >= after)
+        }
+        fn may_save(&mut self) -> bool {
+            self.confirmed += 1;
+            !self.refuses
         }
     }
 
@@ -751,6 +792,54 @@ mod tests {
         let mut page = Page { asks: vec![(8, Ask::StraightOnly)], ..Page::default() };
         let next = run_with(&mut page, |_| face(ME, 0.0, 0.0)).unwrap();
         assert_eq!(saved(next).len(), PICTURES);
+    }
+
+    #[test]
+    fn asks_once_before_saving_and_takes_no_for_an_answer() {
+        for refuses in [false, true] {
+            let asks = vec![(0, Ask::StraightOnly)];
+            let mut page = Page { asks, refuses, ..Page::default() };
+            let next = run_with(&mut page, |_| face(ME, 0.0, 0.0)).unwrap();
+            assert_eq!(next == Next::Failed(Failure::Cancelled), refuses);
+            assert_eq!(page.confirmed, 1);
+        }
+        // Also when the user ends it early.
+        let look = |i: usize| match i.checked_sub(STRAIGHT_FIRST + 1) {
+            None => face(ME, 0.0, 0.0),
+            Some(i) => {
+                let (x, y) = turned((i / PER_DIRECTION).min(ENOUGH_DIRECTIONS - 1), 1.5);
+                face(ME, x, y)
+            }
+        };
+        let enough = STRAIGHT_FIRST + ENOUGH_DIRECTIONS * PER_DIRECTION;
+        let mut page = Page { asks: vec![(enough, Ask::Finish)], refuses: true, ..Page::default() };
+        assert_eq!(run_with(&mut page, look).unwrap(), Next::Failed(Failure::Cancelled));
+        assert_eq!((page.states, page.confirmed), (enough, 1));
+        // And never when there is nothing to save.
+        let mut page = Page::default();
+        run_with(&mut page, |_| Seen::Nothing).unwrap();
+        assert_eq!(page.confirmed, 0);
+    }
+
+    #[test]
+    fn a_hiccup_of_the_camera_does_not_end_it() {
+        for (failures, ends) in [(CAMERA_FAILURES - 1, false), (CAMERA_FAILURES, true)] {
+            let mut n = 0;
+            let mut page = Page { asks: vec![(0, Ask::StraightOnly)], ..Page::default() };
+            let result = run(
+                Guide::new(None, 0.6).unwrap(),
+                &mut page,
+                &mut |_| {
+                    n += 1;
+                    // Twice, with good pictures in between.
+                    anyhow::ensure!(n % 10 >= failures, "no picture");
+                    Ok(IrFrame { data: vec![0; 4], width: 2, height: 2 })
+                },
+                &mut |_| Ok(face(ME, 0.0, 0.0)),
+                &|| Duration::ZERO,
+            );
+            assert_eq!(result.is_err(), ends);
+        }
     }
 
     #[test]

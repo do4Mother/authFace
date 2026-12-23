@@ -488,6 +488,11 @@ if [ "$LOCK_SCREEN_CONFIGURED" = true ]; then
     echo "    sudo rm /etc/pam.d/kde-fingerprint"
     echo ""
 fi
+if [ -e /usr/local/libexec/face-setup ]; then
+    echo "The page in KDE's System Settings has its own copy of the recogniser. Update it too:"
+    echo "  sudo ./deploy-kde.sh"
+    echo ""
+fi
 if [ "${#WARNINGS[@]}" -gt 0 ]; then
     printf '%s\n' "${WARNINGS[@]}"
     echo ""

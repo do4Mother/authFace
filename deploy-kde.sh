@@ -64,8 +64,9 @@ if ! as_user "$CARGO" build --release -p face-enroll --bin face-setup \
 fi
 
 # Where Qt looks for plugins differs between distributions, and CMake knows it.
-PAGE="$(cd "$STAGE" && find usr -path '*/plasma/kcms/systemsettings/kcm_authface.so' -type f)"
-if [ "$(wc -l <<<"$PAGE")" -ne 1 ] || [ -z "$PAGE" ] \
+# The list is of this run, while the folder may hold older builds.
+PAGE="$(grep -m1 '/plasma/kcms/systemsettings/kcm_authface\.so$' "$BUILD_DIR/install_manifest.txt" || true)"
+if [ -z "$PAGE" ] || [ ! -f "$STAGE$PAGE" ] \
     || [ ! -f target/release/face-setup ] || [ ! -f "$STAGE$DESKTOP" ]; then
     echo "Error: the build did not produce what was expected. Nothing was installed."
     exit 1
@@ -77,8 +78,8 @@ install -Dm644 kde/com.github.pfalkingham.authface.policy "$POLICY"
 # By rename, so that one that is running is not disturbed.
 install -Dm755 target/release/face-setup "$HELPER.new"
 mv -f "$HELPER.new" "$HELPER"
-install -Dm755 "$STAGE/$PAGE" "/$PAGE.new"
-mv -f "/$PAGE.new" "/$PAGE"
+install -Dm755 "$STAGE$PAGE" "$PAGE.new"
+mv -f "$PAGE.new" "$PAGE"
 install -Dm644 "$STAGE$DESKTOP" "$DESKTOP"
 
 echo ""

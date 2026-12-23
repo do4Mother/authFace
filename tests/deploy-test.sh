@@ -285,6 +285,7 @@ case_fresh_install() {
     prebuilt_module
     deploy
     expect_status 0
+    not_said "deploy-kde"
     same "$MODULE" "$TOP/module.so"
     [ "$(stat -c '%a %u:%g' "$MODULE")" = "755 0:0" ] || fail "wrong mode or owner"
     [ "$(ls -A /usr/local/lib/security)" = pam_authface.so ] || fail "temporary file left behind"
@@ -839,6 +840,7 @@ step="$1"
 mkdir -p "$DESTDIR/usr/lib/qt6/plugins/plasma/kcms/systemsettings" "$DESTDIR/usr/share/applications"
 echo page >"$DESTDIR/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_authface.so"
 echo entry >"$DESTDIR/usr/share/applications/kcm_authface.desktop"
+echo /usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_authface.so >target/kde/install_manifest.txt
 CMAKE
     chmod +x "$BOX/bin/cargo" "$BOX/bin/cmake"
 }
@@ -870,6 +872,15 @@ case_kde_page_installed() {
     deploy_kde
     expect_status 0
     [ "$(cat "$KDE_HELPER")" = "face-setup 2" ] || fail "not updated"
+    # Even if an older build put the page somewhere else.
+    mkdir -p "$REPO/target/kde/stage/usr/old/plasma/kcms/systemsettings"
+    echo old >"$REPO/target/kde/stage/usr/old/plasma/kcms/systemsettings/kcm_authface.so"
+    deploy_kde
+    expect_status 0
+    [ "$(cat "$KDE_PAGE")" = page ] || fail "not the new page"
+    # An update of face unlock mentions it.
+    deploy
+    said "deploy-kde.sh"
     [ "$(ls -A /usr/local/libexec)" = face-setup ] || fail "temporary file left behind"
     [ "$(ls "$KDE_PAGE"*)" = "$KDE_PAGE" ] || fail "temporary file left behind"
 }

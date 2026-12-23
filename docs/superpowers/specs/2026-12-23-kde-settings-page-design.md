@@ -60,7 +60,7 @@ A window of its own over the settings, with one thing to look at:
 "I cannot move my head" registers 19 straight pictures instead.
 
 If a direction will not fill, "Finish" appears once 5 of the 8 are done. Spare straight
-pictures then make up the 19.
+pictures then fill up to 19.
 
 ### Motion, and what each one is for
 

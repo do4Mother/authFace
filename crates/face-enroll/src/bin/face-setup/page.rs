@@ -8,39 +8,73 @@ use face_auth_core::guided::{mirrored, Ask, Failure, Problem, Screen, Stage, Sta
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 const PICTURE_SIZE: u32 = 240;
 
+enum Word {
+    Ask(Ask),
+    Save,
+}
+
 pub struct Page<W> {
     out: W,
-    asks: mpsc::Receiver<Ask>,
+    words: mpsc::Receiver<Word>,
+    stop: Stopper,
+}
+
+/// Says that it is over, from another thread.
+#[derive(Clone, Default)]
+pub struct Stopper {
     gone: Arc<AtomicBool>,
+    locked: Arc<AtomicBool>,
+}
+
+impl Stopper {
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+    }
+
+    /// The screen is locked.
+    pub fn locked(&self) {
+        self.locked.store(true, Ordering::SeqCst);
+        self.gone.store(true, Ordering::SeqCst);
+    }
 }
 
 impl<W: Write> Page<W> {
     /// Listens to `input` until it ends, which means that the page is gone.
     pub fn new(out: W, input: impl BufRead + Send + 'static) -> Self {
-        let gone = Arc::new(AtomicBool::new(false));
-        let (sender, asks) = mpsc::channel();
-        let ended = gone.clone();
+        let stop = Stopper::default();
+        let (sender, words) = mpsc::channel();
+        let ended = stop.gone.clone();
         std::thread::spawn(move || {
             for line in input.lines() {
-                let ask = match line.as_deref() {
-                    Ok("straight-only") => Ask::StraightOnly,
-                    Ok("finish") => Ask::Finish,
+                let word = match line.as_deref() {
+                    Ok("straight-only") => Word::Ask(Ask::StraightOnly),
+                    Ok("finish") => Word::Ask(Ask::Finish),
+                    Ok("save") => Word::Save,
                     _ => break,
                 };
-                if sender.send(ask).is_err() {
+                if sender.send(word).is_err() {
                     break;
                 }
             }
-            ended.store(true, Ordering::Relaxed);
+            ended.store(true, Ordering::SeqCst);
         });
-        Self { out, asks, gone }
+        Self { out, words, stop }
     }
 
-    pub fn gone_flag(&self) -> Arc<AtomicBool> {
-        self.gone.clone()
+    pub fn stopper(&self) -> Stopper {
+        self.stop.clone()
+    }
+
+    pub fn why_gone(&self) -> &'static str {
+        if self.stop.locked.load(Ordering::SeqCst) {
+            "screen-locked"
+        } else {
+            failure(Failure::Cancelled)
+        }
     }
 
     pub fn line(&mut self, line: &str) -> Result<()> {
@@ -69,6 +103,7 @@ impl<W: Write> Screen for Page<W> {
             Some(Problem::SeveralFaces) => "several-faces",
             Some(Problem::TooFar) => "too-far",
             Some(Problem::TurnedTooFar) => "turned-too-far",
+            Some(Problem::NotStraight) => "not-straight",
             Some(Problem::KeepMoving) => "keep-moving",
         };
         let done: String = state.done.iter().map(|done| if *done { '1' } else { '0' }).collect();
@@ -77,11 +112,32 @@ impl<W: Write> Screen for Page<W> {
     }
 
     fn asked(&mut self) -> Option<Ask> {
-        self.asks.try_recv().ok()
+        // A "save" that was not asked for counts for nothing.
+        self.words.try_iter().find_map(|word| match word {
+            Word::Ask(ask) => Some(ask),
+            Word::Save => None,
+        })
     }
 
     fn gone(&self) -> bool {
-        self.gone.load(Ordering::Relaxed)
+        self.stop.is_gone()
+    }
+
+    fn may_save(&mut self) -> bool {
+        // What was said before the question is no answer to it.
+        self.words.try_iter().for_each(drop);
+        if self.gone() || self.line("saving").is_err() {
+            return false;
+        }
+        loop {
+            match self.words.recv_timeout(Duration::from_millis(100)) {
+                Ok(Word::Save) => return !self.stop.locked.load(Ordering::SeqCst),
+                Ok(Word::Ask(_)) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.gone() => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 }
 
@@ -118,6 +174,40 @@ mod tests {
         let rest = &page.out[head.len()..];
         assert!(rest[..240 * 240].iter().all(|v| *v == 7));
         assert_eq!(&rest[240 * 240..], b"state circle keep-moving 0.500 -1.000 10000001 1\n");
+    }
+
+    /// Input whose words come only after a while.
+    struct Slow(Option<&'static [u8]>, Duration);
+    impl std::io::Read for Slow {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.1);
+            let words = self.0.take().unwrap_or(b"");
+            out[..words.len()].copy_from_slice(words);
+            Ok(words.len())
+        }
+    }
+
+    #[test]
+    fn saves_only_if_the_page_agrees_after_being_asked() {
+        let later = Duration::from_millis(200);
+        let ask = |words, wait| {
+            let mut page = Page::new(Vec::new(), std::io::BufReader::new(Slow(Some(words), wait)));
+            if wait == Duration::ZERO {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            (page.may_save(), page.why_gone())
+        };
+        assert_eq!(ask(b"save\n", later), (true, "cancelled"));
+        assert_eq!(ask(b"finish\nsave\n", later), (true, "cancelled"));
+        assert_eq!(ask(b"finish\n", later), (false, "cancelled"));
+        assert_eq!(ask(b"", later), (false, "cancelled"));
+        assert_eq!(ask(b"save\n", Duration::ZERO), (false, "cancelled"));
+
+        let slow = Slow(Some(b"save\n"), later);
+        let mut page = Page::new(Vec::new(), std::io::BufReader::new(slow));
+        page.stopper().locked();
+        assert!(page.gone() && !page.may_save());
+        assert_eq!(page.why_gone(), "screen-locked");
     }
 
     #[test]

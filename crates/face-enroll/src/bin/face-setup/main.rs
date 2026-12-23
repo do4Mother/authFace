@@ -3,20 +3,21 @@
 //! Takes a single word, and works for the user who called pkexec. `status` is allowed
 //! without a password, so there must never be a way to pass it a path or a name.
 
+mod login;
 mod page;
 mod prompt;
 
 use anyhow::{Context, Result};
 use face_auth_core::error::FaceAuthError;
-use face_auth_core::guided::{Next, Screen, TIME_LIMIT};
+use face_auth_core::guided::{Failure, Next, Screen, TIME_LIMIT};
+use face_auth_core::limit;
 use face_auth_core::storage::EmbeddingStore;
 use face_auth_core::user::{self, UserInfo};
 use face_auth_core::{FaceAuth, FaceAuthConfig};
 use page::Page;
 use std::io::{BufReader, Write};
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const USAGE: &str = "usage: face-setup register|add|test|status\n\
                      Started by the Face Unlock page of KDE's System Settings, through pkexec.";
@@ -47,7 +48,7 @@ fn main() {
     }
 
     let mut page = Page::new(std::io::stdout(), BufReader::new(std::io::stdin()));
-    watch(&page);
+    watch(&page, user.uid);
     let end = session(word, &user, &mut page).unwrap_or_else(|e| {
         eprintln!("{e:#}");
         reason(&e)
@@ -65,15 +66,24 @@ fn caller() -> Result<UserInfo> {
     user::lookup_uid(uid)
 }
 
-/// Ends the program if it hangs, for example because the page takes no more pictures.
-/// The camera must not stay on for that.
-fn watch<W: Write>(page: &Page<W>) {
-    let gone = page.gone_flag();
+/// Stops when the screen is locked. Also ends the program if it hangs, for example
+/// because the page takes no more pictures. The camera must not stay on for that.
+fn watch<W: Write>(page: &Page<W>, uid: u32) {
+    let stop = page.stopper();
     std::thread::spawn(move || {
         const PATIENCE: Duration = Duration::from_secs(10);
-        let start = Instant::now();
-        while !gone.load(Ordering::Relaxed) && start.elapsed() < TIME_LIMIT + PATIENCE {
-            std::thread::sleep(Duration::from_millis(200));
+        // The clock goes on while the computer sleeps.
+        let start = limit::now().unwrap_or(0);
+        let in_time = || limit::now().is_ok_and(|now| now - start < (TIME_LIMIT + PATIENCE).as_secs());
+        while !stop.is_gone() && in_time() {
+            match login::is_open(uid) {
+                Ok(true) => std::thread::sleep(Duration::from_millis(400)),
+                Ok(false) => stop.locked(),
+                Err(e) => {
+                    eprintln!("cannot tell whether the screen is locked: {e:#}");
+                    stop.locked();
+                }
+            }
         }
         std::thread::sleep(PATIENCE);
         std::process::exit(1);
@@ -85,6 +95,9 @@ fn session<W: Write>(word: &str, user: &UserInfo, page: &mut Page<W>) -> Result<
     if word != "test" && prompt::accepts_face(&prompt::PAM_DIRS.map(Path::new)) {
         return Ok("prompt-accepts-face");
     }
+    if !login::is_open(user.uid)? {
+        return Ok("screen-locked");
+    }
     let config = FaceAuthConfig::load_for_auth(&user.name)?;
     let (window, pause) = (config.scan_duration_ms(), config.scan_interval_ms());
     let mut auth = FaceAuth::for_setup(config)?;
@@ -93,18 +106,20 @@ fn session<W: Write>(word: &str, user: &UserInfo, page: &mut Page<W>) -> Result<
         return Ok(match matched {
             Some(true) => "match",
             Some(false) => "no-match",
-            None => "cancelled",
+            None => page.why_gone(),
         });
     }
     Ok(match auth.register(&user.name, word == "add", page)? {
         Next::Finished(_) => "registered",
+        Next::Failed(Failure::Cancelled) => page.why_gone(),
         Next::Failed(failure) => page::failure(failure),
         Next::Continue => "error",
     })
 }
 
+/// Leaves the user's own settings alone, since this needs no password.
 fn status(user: &UserInfo) -> &'static str {
-    let store = FaceAuthConfig::load_for_auth(&user.name)
+    let store = FaceAuthConfig::load_system()
         .and_then(|config| EmbeddingStore::load(&user.name, &config.embeddings_dir()));
     match store {
         Ok(store) if store.embeddings.is_empty() => "none",

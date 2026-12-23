@@ -7,7 +7,7 @@ import org.kde.kirigami as Kirigami
 FocusScope {
     id: page
 
-    // starting, find, straight, circle, done, or failed
+    // starting, find, straight, circle, saving, done, or failed
     property string stage: "starting"
     // A passing problem: the picture dims, and it goes on when the problem is gone.
     property string problem: ""
@@ -31,6 +31,7 @@ FocusScope {
         case "find": return "Place your face in the frame";
         case "straight": return "Look straight at the camera";
         case "circle": return "Move your head slowly in a circle";
+        case "saving": return "Saving";
         default: return "Starting the camera";
         }
     }
@@ -57,7 +58,7 @@ FocusScope {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: Kirigami.Units.gridUnit * 8
-            faceFound: ["straight", "circle", "done"].includes(page.stage)
+            faceFound: ["straight", "circle", "saving", "done"].includes(page.stage)
             dimmed: page.problem !== "" || page.stage === "failed" || page.stage === "starting"
             finished: page.stage === "done"
             Accessible.role: Accessible.Graphic
@@ -81,7 +82,7 @@ FocusScope {
             Layout.fillWidth: true
             QQC2.Button {
                 id: cancel
-                visible: page.stage !== "done"
+                visible: page.stage !== "done" && page.stage !== "saving"
                 text: page.stage === "failed" ? "Close" : "Cancel"
                 onClicked: page.closeRequested()
             }

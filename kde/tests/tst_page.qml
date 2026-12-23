@@ -102,6 +102,16 @@ TestCase {
         page.registerWindow.close();
     }
 
+    function test_closing_while_it_saves_still_tells_the_result() {
+        open("none");
+        click("Register your face");
+        setup.says({ stage: "saving" });
+        page.registerWindow.close();
+        setup.finishWith("registered");
+        verify(says("Your face is registered"));
+        verify(page.good);
+    }
+
     function test_long_texts_stay_inside() {
         open("registered");
         page.width = 260;

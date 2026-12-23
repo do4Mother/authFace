@@ -62,7 +62,7 @@ TestCase {
 
     function test_every_problem_has_a_text() {
         open();
-        const words = ["unclear", "no-face", "several-faces", "too-far", "turned-too-far", "keep-moving"];
+        const words = ["unclear", "no-face", "several-faces", "too-far", "turned-too-far", "not-straight", "keep-moving"];
         for (const word of words) {
             setup.says({ stage: "circle", problem: word });
             verify(Texts.problem(word) !== "", word);
@@ -75,7 +75,8 @@ TestCase {
     function test_every_failure_has_a_text_data() {
         return [
             { tag: "someone-else", retry: true }, { tag: "took-too-long", retry: true },
-            { tag: "camera-busy", retry: true }, { tag: "error", retry: true },
+            { tag: "camera-busy", retry: true }, { tag: "screen-locked", retry: true },
+            { tag: "unknown", retry: false }, { tag: "error", retry: true },
             { tag: "not-the-saved-face", retry: false }, { tag: "too-many-looks", retry: false },
             { tag: "not-registered", retry: false }, { tag: "outdated", retry: false },
             { tag: "no-camera", retry: false }, { tag: "external-camera", retry: false },
@@ -146,6 +147,16 @@ TestCase {
         // And it opens again, fresh.
         open();
         verify(says("Starting the camera"));
+    }
+
+    function test_saving_cannot_be_cancelled() {
+        open();
+        setup.says({ stage: "circle" });
+        setup.says({ stage: "saving" });
+        verify(says("Saving"));
+        compare(button("Cancel"), null);
+        setup.finishWith("registered");
+        verify(says("Your face is registered"));
     }
 
     function test_asking_for_straight_only_and_finish() {

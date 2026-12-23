@@ -28,6 +28,14 @@ case "$1:$2" in
         cat >/dev/null
         echo gone >"$3"
         ;;
+    saves:*)
+        echo start
+        echo saving
+        read -r answer
+        sleep 0.3
+        [ "$answer" = save ] && echo "end registered"
+        ;;
+    dies-saving:*) echo start; echo saving; read -r answer ;;
     asking-password:*) exec sleep 20 ;;
     dismissed:*) exit 126 ;;
     refused:*) exit 127 ;;

@@ -138,6 +138,8 @@ impl FaceAuth {
         add: bool,
         screen: &mut dyn guided::Screen,
     ) -> Result<guided::Next> {
+        let mut cam = open_when_free(self.handover.as_ref(), &mut || self.config.open_camera())?;
+        // Read while the camera is ours, so nobody else is registering meanwhile.
         let dir = self.config.embeddings_dir();
         let saved = if add { Some(EmbeddingStore::load(user, &dir)?.embeddings) } else { None };
         let guide = match guided::Guide::new(saved, self.config.threshold()) {
@@ -145,8 +147,9 @@ impl FaceAuth {
             Err(failure) => return Ok(guided::Next::Failed(failure)),
         };
 
-        let mut cam = open_when_free(self.handover.as_ref(), &mut || self.config.open_camera())?;
-        let start = Instant::now();
+        // Goes on while the computer sleeps.
+        let start = limit::now()?;
+        let elapsed = || limit::now().map_or(guided::TIME_LIMIT, |now| Duration::from_secs(now - start));
         let timeout = self.config.capture_timeout_ms();
         let (encoder, detector) = (&mut self.encoder, &self.detector);
         let mut capture = |stop: &dyn Fn() -> bool| cam.capture_illuminated_frame_until(timeout, stop);
@@ -161,7 +164,7 @@ impl FaceAuth {
             let embedding = encode_face(encoder, frame, &face.landmarks)?;
             Ok(Seen::Face { embedding, landmarks: face.landmarks })
         };
-        let next = guided::run(guide, screen, &mut capture, &mut look, &|| start.elapsed())?;
+        let next = guided::run(guide, screen, &mut capture, &mut look, &elapsed)?;
         if let guided::Next::Finished(embeddings) = &next {
             EmbeddingStore { embeddings: embeddings.clone() }.save(user, &dir)?;
         }

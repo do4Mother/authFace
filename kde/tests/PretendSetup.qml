@@ -18,7 +18,7 @@ QtObject {
     function call(what) { calls = calls.concat([what]); }
     function refresh() { call("refresh"); }
     function start(what) { call("start " + what); task = what; stage = ""; problem = ""; canFinish = false; stateChanged(); }
-    function stop() { call("stop"); finishWith("cancelled"); }
+    function stop() { call("stop"); if (stage !== "saving") finishWith("cancelled"); }
     function straightOnly() { call("straight-only"); }
     function finish() { call("finish"); }
 

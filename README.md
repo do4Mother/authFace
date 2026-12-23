@@ -281,7 +281,8 @@ CMake and the development files of Qt 6.10 or later and KDE; the script names th
 packages if the build fails. `/usr` must be writable. Open **System Settings >
 Security & Privacy > Face Unlock**.
 
-Face unlock does not need the page. After a large update of Plasma the page may be
+Face unlock does not need the page. Run both scripts after updating authFace: the page
+has its own copy of the recogniser. After a large update of Plasma the page may be
 missing: run the script again.
 
 ### Uninstall
@@ -395,18 +396,20 @@ straight at the camera, then move your head slowly in a circle until the ring is
 green. Once five of the eight directions are done you can also press **Finish**.
 **I cannot move my head** takes only straight pictures.
 
-- It takes 19 pictures, where `face-enroll` takes 5. In a short test with one person,
+- It saves up to 19 pictures, where `face-enroll` takes 5. In a short test with one person,
   more pictures gave higher scores. Turning the head did not add to that.
 - The face you had stays until the new one is complete. Cancelling, closing the
-  window, an error, or more than 90 seconds change nothing.
+  window, locking the screen, an error, or more than 90 seconds change nothing.
 - **Add another look** first checks that you match the registered face. Every added
   look also makes it a little easier for someone else to match.
 - Registering, adding and testing ask for an administrator's password each time. The
   page itself runs as you and only shows what `/usr/local/libexec/face-setup` reports.
   That program runs as root, registers only the user who started it, uses only the
-  built-in camera, and writes no picture to disk.
-- It refuses to start if the password prompt (PAM service `polkit-1`) accepts a face.
-  Otherwise whoever passes for you could register themselves.
+  built-in camera unless `allow_external_camera` is set, and writes no picture to disk.
+- It refuses to register if the PAM service of the password prompt, `polkit-1`, names
+  authFace or Howdy. Otherwise whoever passes for you could register themselves. It
+  cannot recognise other face programs, so do not add one there.
+- If something goes wrong, the details are in `journalctl --user`.
 
 ### In the GTK app
 
