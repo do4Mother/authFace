@@ -14,7 +14,12 @@ with a security pass over the whole tree.
   The largest face is now found, straightened by its eyes, nose and mouth, and
   cropped. Scores of the same user, medians against five normal-light frames:
   0.98 in normal light, 0.96 in dim light, 0.84 with glasses, 0.92 while moving
-  closer and back. This is not a liveness check.
+  closer and back. The lowest were 0.72 with glasses and 0.49 for the first,
+  overexposed picture at close range. A scan attempt takes about 26 ms longer.
+  On the lock screen, the user was accepted in normal light, dim light and with
+  glasses. **Another person was tried only briefly:** one complete scan at the
+  same desk was refused, and none was accepted. The pass mark of 0.60 has not
+  been checked against more people. This is not a liveness check.
   **Everyone must enrol again**; saved faces of earlier versions are refused.
 
 Three issues combined into a local privilege escalation on a deployed system.
