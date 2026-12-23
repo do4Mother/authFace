@@ -24,6 +24,13 @@ pub enum FaceAuthError {
     ExternalCamera { device: String },
 
     #[error(
+        "{device} is not a built-in camera; remove the `device` setting that names it \
+         to find the built-in one, or to use it anyway, set \
+         allow_external_camera = true in /etc/face-auth.toml"
+    )]
+    ConfiguredExternalCamera { device: String },
+
+    #[error(
         "face unlock is paused after 5 failed scans; use the password, or wait {minutes} min"
     )]
     Paused { minutes: u64 },

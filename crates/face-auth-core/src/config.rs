@@ -1,4 +1,5 @@
 use crate::capture::{ir_devices, open_trusted, Camera};
+use crate::error::FaceAuthError;
 use crate::user;
 use anyhow::{bail, Context, Result};
 use config::{Config, Environment, File};
@@ -232,7 +233,19 @@ impl FaceAuthConfig {
             Some(device) => vec![device.clone()],
             None => ir_devices().into_iter().map(|(path, _)| path).collect(),
         };
-        open_trusted(paths, self.allow_external_camera()).map(|(_, camera)| camera)
+        open_trusted(paths, self.allow_external_camera())
+            .map(|(_, camera)| camera)
+            .map_err(|error| self.explain(error))
+    }
+
+    /// A configured camera that is refused may only have got a new number.
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        match error.downcast_ref() {
+            Some(FaceAuthError::ExternalCamera { device }) if self.device.is_some() => {
+                FaceAuthError::ConfiguredExternalCamera { device: device.clone() }.into()
+            }
+            _ => error,
+        }
     }
 
     pub fn threshold(&self) -> f32 {
@@ -338,6 +351,20 @@ mod tests {
             model_path: Some("/usr/local/share/face-auth/w600k_mbf.onnx".to_string()),
             ..FaceAuthConfig::default()
         }
+    }
+
+    #[test]
+    fn a_configured_external_camera_is_explained() {
+        let refused = || FaceAuthError::ExternalCamera { device: "/dev/video4".to_string() }.into();
+        let detected = FaceAuthConfig::default().explain(refused()).to_string();
+        assert!(!detected.contains("remove"), "{detected}");
+
+        let configured = system_baseline().explain(refused()).to_string();
+        for part in ["/dev/video4", "is not a built-in camera", "remove", "`device`", "allow_external_camera"] {
+            assert!(configured.contains(part), "{part}: {configured}");
+        }
+        let busy = system_baseline().explain(FaceAuthError::CameraBusy.into()).to_string();
+        assert!(busy.contains("in use"), "{busy}");
     }
 
     #[test]

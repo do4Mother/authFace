@@ -66,7 +66,7 @@ impl FaceAuth {
 
     fn with_limit(config: FaceAuthConfig, user: &str, dir: &Path) -> Result<Self> {
         let limit = ScanLimit::new(dir, user)?;
-        limit.check(limit::now()?)?;
+        limit.check(limit::now)?;
         Ok(Self { limit: Some(limit), ..Self::new(config)? })
     }
 
@@ -103,7 +103,7 @@ impl FaceAuth {
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
 
         // Checks the limit again: another scan may have failed in the meantime.
-        let attempt = Attempt::start(self.limit.as_ref(), limit::now()?)?;
+        let attempt = Attempt::start(self.limit.as_ref(), limit::now)?;
         let mut cam = self.config.open_camera()?;
         tracing::debug!(elapsed = ?t0.elapsed(), "camera open");
 
@@ -346,7 +346,7 @@ fn scan_pictures(
             nap(deadline);
             continue;
         };
-        match attempt.judged(matched, limit::now()?) {
+        match attempt.judged(matched, limit::now) {
             Ok(()) => {}
             Err(e) if matched => tracing::warn!("cannot clear the failed scans: {e:#}"),
             Err(e) => return Err(e.context("cannot count a failed scan")),
@@ -383,7 +383,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let limit = ScanLimit::new(&dir, "anna").unwrap();
         for n in 1..=limit::MAX_FAILURES {
-            let attempt = Attempt::start(Some(&limit), limit::now().unwrap()).unwrap();
+            let attempt = Attempt::start(Some(&limit), limit::now).unwrap();
             let seen = std::cell::Cell::new(false);
             let result = scan_pictures(attempt, 5000, 1, &|| seen.get(), &mut picture, &mut |_| {
                 seen.set(true);
@@ -391,7 +391,7 @@ mod tests {
             });
             assert_eq!(result.unwrap(), None, "scan {n}");
         }
-        let error = Attempt::start(Some(&limit), limit::now().unwrap()).err().unwrap();
+        let error = Attempt::start(Some(&limit), limit::now).err().unwrap();
         assert!(matches!(error.downcast_ref(), Some(FaceAuthError::Paused { .. })), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -401,10 +401,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("authface-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let limit = ScanLimit::new(&dir, "anna").unwrap();
-        let attempt = Attempt::start(Some(&limit), limit::now().unwrap()).unwrap();
+        let attempt = Attempt::start(Some(&limit), limit::now).unwrap();
         let result = scan_pictures(attempt, 20, 1, &|| false, &mut picture, &mut |_| Ok(None));
         assert_eq!(result.unwrap(), Some(false));
-        assert_eq!(limit.failed(limit::now().unwrap()).unwrap(), 1);
+        assert_eq!(limit.failed(limit::now).unwrap(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -413,7 +413,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("authface-lost-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let limit = ScanLimit::new(&dir, "anna").unwrap();
-        let attempt = Attempt::start(Some(&limit), limit::now().unwrap()).unwrap();
+        let attempt = Attempt::start(Some(&limit), limit::now).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         // The next picture would match.
         let mut answers = [Ok(Some(false)), Ok(Some(true))].into_iter();
@@ -436,7 +436,7 @@ mod tests {
 
         let limit = limit::ScanLimit::new(&dir, "anna").unwrap();
         for _ in 0..limit::MAX_FAILURES {
-            limit.failed(limit::now().unwrap()).unwrap();
+            limit.failed(limit::now).unwrap();
         }
         assert!(matches!(error().downcast_ref(), Some(FaceAuthError::Paused { .. })), "{}", error());
         std::fs::remove_dir_all(&dir).unwrap();

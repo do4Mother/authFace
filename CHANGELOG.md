@@ -28,7 +28,8 @@ with a security pass over the whole tree.
   USB port on the way to the camera as built in. `allow_external_camera = true` in
   `/etc/face-auth.toml` lifts this, for external cameras and for computers whose
   firmware does not describe its ports. On the reference laptop the built-in camera
-  is accepted; no external camera was tried.
+  is accepted; no external camera was tried. The settings app's preview follows the
+  same rule and says why a camera is refused.
 
 - **Face unlock pauses after 5 failed scans in a row.** A face that did not match
   could try again without limit. Now only the password works until 10 minutes after

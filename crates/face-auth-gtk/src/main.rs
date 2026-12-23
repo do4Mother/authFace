@@ -86,7 +86,8 @@ fn build_ui(app: &libadwaita::Application) {
 
     let cameras = face_auth_core::capture::enumerate_ir_cameras(config.allow_external_camera());
     let (camera_display, camera_paths): (Vec<String>, Vec<String>) = if cameras.is_empty() {
-        (vec!["No IR camera found".to_string()], vec![config.device()])
+        // The preview says why.
+        (vec!["No usable IR camera".to_string()], Vec::new())
     } else {
         cameras
             .iter()
@@ -223,11 +224,7 @@ fn build_ui(app: &libadwaita::Application) {
         .content(&toolbar_view)
         .build();
 
-    let controller = CaptureController::new(
-        &config.detector_model_path(),
-        config.detector_threshold(),
-        &config.device(),
-    );
+    let controller = CaptureController::new(config.clone());
 
     let state = Rc::new(GuiState {
         controller: RefCell::new(controller),

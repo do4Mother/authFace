@@ -42,9 +42,14 @@ impl ScanLimit {
         Ok(Self { path: dir.join(format!("{user}.failures")) })
     }
 
-    /// Fails with [`FaceAuthError::Paused`] if faces are refused at `now`.
-    pub fn check(&self, now: u64) -> Result<()> {
-        let record = self.read(&self.open()?, now)?;
+    /// Fails with [`FaceAuthError::Paused`] if faces are refused now.
+    ///
+    /// Like the others, it asks for the time only once the file is locked. An
+    /// earlier time could be before a failure that another scan has just counted.
+    pub fn check(&self, now: impl FnOnce() -> Result<u64>) -> Result<()> {
+        let file = self.open()?;
+        let now = now()?;
+        let record = self.read(&file, now)?;
         if record.failures < MAX_FAILURES {
             return Ok(());
         }
@@ -53,8 +58,9 @@ impl ScanLimit {
     }
 
     /// Counts a failed scan and returns the new count.
-    pub fn failed(&self, now: u64) -> Result<u32> {
+    pub fn failed(&self, now: impl FnOnce() -> Result<u64>) -> Result<u32> {
         let file = self.open()?;
+        let now = now()?;
         let failures = self.read(&file, now)?.failures.saturating_add(1);
         let contents = format!("{failures} {now}\n");
         // Cut to length only afterwards: an empty file would mean no failures.
@@ -131,7 +137,7 @@ pub struct Attempt<'a> {
 
 impl<'a> Attempt<'a> {
     /// Fails if face unlock is paused, so that no scan can go without the check.
-    pub fn start(limit: Option<&'a ScanLimit>, now: u64) -> Result<Self> {
+    pub fn start(limit: Option<&'a ScanLimit>, now: impl FnOnce() -> Result<u64>) -> Result<Self> {
         if let Some(limit) = limit {
             limit.check(now)?;
         }
@@ -139,7 +145,7 @@ impl<'a> Attempt<'a> {
     }
 
     /// To be called for every picture of a face, before acting on the result.
-    pub fn judged(&mut self, matched: bool, now: u64) -> Result<()> {
+    pub fn judged(&mut self, matched: bool, now: impl FnOnce() -> Result<u64>) -> Result<()> {
         let Some(limit) = self.limit else {
             return Ok(());
         };
@@ -191,17 +197,39 @@ mod tests {
         }
     }
 
+    fn at(seconds: u64) -> impl Fn() -> anyhow::Result<u64> {
+        move || Ok(seconds)
+    }
+
+    /// Read earlier, the time could be older than a failure that another scan
+    /// counts while this one waits, and the file would seem damaged.
+    #[test]
+    fn the_time_is_read_while_the_file_is_locked() {
+        let dir = Dir::new("order");
+        let limit = dir.limit("anna");
+        limit.failed(at(100)).unwrap();
+        let locked = || {
+            let file = File::open(dir.file("anna")).unwrap();
+            // SAFETY: flock takes no pointers.
+            let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+            assert!(!free, "the file is not locked yet");
+            Ok(100)
+        };
+        limit.check(locked).unwrap();
+        limit.failed(locked).unwrap();
+    }
+
     #[test]
     fn fifth_failure_pauses() {
         let dir = Dir::new("fifth");
         let limit = dir.limit("anna");
-        limit.check(100).unwrap();
+        limit.check(at(100)).unwrap();
         for n in 1..=4 {
-            assert_eq!(limit.failed(100).unwrap(), n);
-            limit.check(100).unwrap();
+            assert_eq!(limit.failed(at(100)).unwrap(), n);
+            limit.check(at(100)).unwrap();
         }
-        assert_eq!(limit.failed(100).unwrap(), 5);
-        assert_eq!(pause(limit.check(100)), Some(10));
+        assert_eq!(limit.failed(at(100)).unwrap(), 5);
+        assert_eq!(pause(limit.check(at(100))), Some(10));
     }
 
     #[test]
@@ -209,11 +237,11 @@ mod tests {
         let dir = Dir::new("ends");
         let limit = dir.limit("anna");
         for _ in 0..5 {
-            limit.failed(100).unwrap();
+            limit.failed(at(100)).unwrap();
         }
-        assert_eq!(pause(limit.check(699)), Some(1));
-        limit.check(700).unwrap();
-        assert_eq!(limit.failed(700).unwrap(), 1);
+        assert_eq!(pause(limit.check(at(699))), Some(1));
+        limit.check(at(700)).unwrap();
+        assert_eq!(limit.failed(at(700)).unwrap(), 1);
     }
 
     #[test]
@@ -221,9 +249,9 @@ mod tests {
         let dir = Dir::new("old");
         let limit = dir.limit("anna");
         for _ in 0..4 {
-            limit.failed(100).unwrap();
+            limit.failed(at(100)).unwrap();
         }
-        assert_eq!(limit.failed(700).unwrap(), 1);
+        assert_eq!(limit.failed(at(700)).unwrap(), 1);
     }
 
     #[test]
@@ -232,20 +260,20 @@ mod tests {
         let limit = dir.limit("anna");
         limit.clear().unwrap();
         for _ in 0..4 {
-            limit.failed(100).unwrap();
+            limit.failed(at(100)).unwrap();
         }
         limit.clear().unwrap();
-        assert_eq!(limit.failed(100).unwrap(), 1);
+        assert_eq!(limit.failed(at(100)).unwrap(), 1);
     }
 
     #[test]
     fn accounts_are_separate() {
         let dir = Dir::new("accounts");
         for _ in 0..5 {
-            dir.limit("anna").failed(100).unwrap();
+            dir.limit("anna").failed(at(100)).unwrap();
         }
-        assert!(pause(dir.limit("anna").check(100)).is_some());
-        dir.limit("ben").check(100).unwrap();
+        assert!(pause(dir.limit("anna").check(at(100))).is_some());
+        dir.limit("ben").check(at(100)).unwrap();
         assert!(ScanLimit::new(&dir.0, "../ben").is_err());
     }
 
@@ -253,11 +281,11 @@ mod tests {
     fn a_scan_counts_once() {
         let dir = Dir::new("once");
         let limit = dir.limit("anna");
-        let mut attempt = Attempt::start(Some(&limit), 100).unwrap();
+        let mut attempt = Attempt::start(Some(&limit), at(100)).unwrap();
         for _ in 0..10 {
-            attempt.judged(false, 100).unwrap();
+            attempt.judged(false, at(100)).unwrap();
         }
-        assert_eq!(limit.failed(100).unwrap(), 2);
+        assert_eq!(limit.failed(at(100)).unwrap(), 2);
     }
 
     #[test]
@@ -265,26 +293,26 @@ mod tests {
         let dir = Dir::new("cancelled");
         let limit = dir.limit("anna");
         for _ in 0..5 {
-            Attempt::start(Some(&limit), 100).unwrap().judged(false, 100).unwrap();
+            Attempt::start(Some(&limit), at(100)).unwrap().judged(false, at(100)).unwrap();
         }
-        assert!(pause(limit.check(100)).is_some());
+        assert!(pause(limit.check(at(100))).is_some());
     }
 
     #[test]
     fn a_late_match_is_not_a_failure() {
         let dir = Dir::new("late");
         let limit = dir.limit("anna");
-        let mut attempt = Attempt::start(Some(&limit), 100).unwrap();
-        attempt.judged(false, 100).unwrap();
-        attempt.judged(true, 100).unwrap();
-        assert_eq!(limit.failed(100).unwrap(), 1);
+        let mut attempt = Attempt::start(Some(&limit), at(100)).unwrap();
+        attempt.judged(false, at(100)).unwrap();
+        attempt.judged(true, at(100)).unwrap();
+        assert_eq!(limit.failed(at(100)).unwrap(), 1);
     }
 
     #[test]
     fn without_a_limit_nothing_is_counted() {
-        let mut attempt = Attempt::start(None, 100).unwrap();
-        attempt.judged(false, 100).unwrap();
-        attempt.judged(true, 100).unwrap();
+        let mut attempt = Attempt::start(None, at(100)).unwrap();
+        attempt.judged(false, at(100)).unwrap();
+        attempt.judged(true, at(100)).unwrap();
     }
 
     #[test]
@@ -292,10 +320,10 @@ mod tests {
         let dir = Dir::new("threads");
         std::thread::scope(|s| {
             for _ in 0..8 {
-                s.spawn(|| dir.limit("anna").failed(100).unwrap());
+                s.spawn(|| dir.limit("anna").failed(at(100)).unwrap());
             }
         });
-        assert_eq!(dir.limit("anna").failed(100).unwrap(), 9);
+        assert_eq!(dir.limit("anna").failed(at(100)).unwrap(), 9);
     }
 
     #[test]
@@ -304,7 +332,7 @@ mod tests {
         let limit = dir.limit("anna");
         for contents in ["x", "5", "-1 3", "1 2 3", "1 101", "99999999999 1"] {
             fs::write(dir.file("anna"), contents).unwrap();
-            for error in [limit.check(100).unwrap_err(), limit.failed(100).unwrap_err()] {
+            for error in [limit.check(at(100)).unwrap_err(), limit.failed(at(100)).unwrap_err()] {
                 assert!(
                     matches!(error.downcast_ref(), Some(FaceAuthError::DamagedLimit { .. })),
                     "{contents:?}: {error}"
@@ -313,7 +341,7 @@ mod tests {
             }
         }
         fs::write(dir.file("anna"), "").unwrap();
-        limit.check(100).unwrap();
+        limit.check(at(100)).unwrap();
     }
 
     #[test]
@@ -323,8 +351,8 @@ mod tests {
         let target = dir.0.join("target");
         fs::write(&target, "keep").unwrap();
         std::os::unix::fs::symlink(&target, dir.file("anna")).unwrap();
-        assert!(limit.failed(100).is_err());
-        assert!(limit.check(100).is_err());
+        assert!(limit.failed(at(100)).is_err());
+        assert!(limit.check(at(100)).is_err());
         assert_eq!(fs::read_to_string(target).unwrap(), "keep");
     }
 
@@ -332,14 +360,14 @@ mod tests {
     fn unwritable_directory_is_an_error() {
         let dir = Dir::new("not-a-directory");
         fs::write(&dir.0, "").unwrap();
-        assert!(ScanLimit::new(&dir.0, "anna").and_then(|l| l.failed(100)).is_err());
+        assert!(ScanLimit::new(&dir.0, "anna").and_then(|l| l.failed(at(100))).is_err());
         fs::remove_file(&dir.0).unwrap();
     }
 
     #[test]
     fn only_the_owner_can_read_it() {
         let dir = Dir::new("modes");
-        dir.limit("anna").failed(100).unwrap();
+        dir.limit("anna").failed(at(100)).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.0), 0o700);
         assert_eq!(mode(&dir.file("anna")), 0o600);

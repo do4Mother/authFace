@@ -844,6 +844,9 @@ allow_external_camera = true
 ```
 
 With this setting, anyone who can plug something in can try a fake camera.
+
+If the message mentions a `device` setting, your built-in camera may only have got a
+new number. Remove `device` from `/etc/face-auth.toml` and it is found by itself.
 `detect-camera`, below, shows what the firmware says.
 
 ### "face unlock is paused after 5 failed scans"
@@ -867,7 +870,10 @@ cargo run --example detect-camera
 ```
 
 Lists every V4L2 node, whether its name looks like an IR sensor, whether it
-really opens as a GREY capture device, and which one authentication would pick.
+really opens as a GREY capture device, and whether it is built in. Two lists follow.
+Authentication uses the first entry of `built-in only`, or of `all` with
+`allow_external_camera = true`. A `device` setting replaces that choice. The program
+does not read your settings, so it cannot tell which case applies.
 
 V4L2 cuts names off at 31 characters, so "Integrated Camera: Integrated IR" is
 listed as "Integrated Camera: Integrated I". A name of exactly 31 characters

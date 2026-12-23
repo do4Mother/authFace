@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use face_auth_core::capture::{Camera, IrFrame};
 use face_auth_core::detector::{assess_frame, FaceDetector, FrameQuality};
 use face_auth_core::preprocess::histogram_equalize;
+use face_auth_core::FaceAuthConfig;
 
 /// Cap how long a single capture may block, so switching camera or pressing
 /// Enrol does not wait out the full authentication timeout.
@@ -36,13 +37,11 @@ pub struct CaptureController {
     thread: Option<thread::JoinHandle<()>>,
     sender: SyncSender<PreviewEvent>,
     pub receiver: mpsc::Receiver<PreviewEvent>,
-    device: String,
-    detector_model: String,
-    detector_threshold: f32,
+    config: FaceAuthConfig,
 }
 
 impl CaptureController {
-    pub fn new(detector_model: &str, detector_threshold: f32, device: &str) -> Self {
+    pub fn new(config: FaceAuthConfig) -> Self {
         // Depth 1 with try_send: the UI redraws at its own pace, and a queue
         // that grows faster than it drains only buys latency and memory.
         let (tx, rx) = mpsc::sync_channel(1);
@@ -51,14 +50,12 @@ impl CaptureController {
             thread: None,
             sender: tx,
             receiver: rx,
-            device: device.to_string(),
-            detector_model: detector_model.to_string(),
-            detector_threshold,
+            config,
         }
     }
 
     pub fn set_device(&mut self, device: &str) {
-        self.device = device.to_string();
+        self.config.device = Some(device.to_string());
         self.restart();
     }
 
@@ -69,12 +66,10 @@ impl CaptureController {
         self.shutdown.store(false, Ordering::Relaxed);
         let shutdown = self.shutdown.clone();
         let tx = self.sender.clone();
-        let device = self.device.clone();
-        let detector_model = self.detector_model.clone();
-        let detector_threshold = self.detector_threshold;
+        let config = self.config.clone();
 
         self.thread = Some(thread::spawn(move || {
-            capture_loop(shutdown, tx, device, detector_model, detector_threshold);
+            capture_loop(shutdown, tx, config);
         }));
     }
 
@@ -102,11 +97,9 @@ impl Drop for CaptureController {
 fn capture_loop(
     shutdown: Arc<AtomicBool>,
     tx: SyncSender<PreviewEvent>,
-    device: String,
-    detector_model: String,
-    detector_threshold: f32,
+    config: FaceAuthConfig,
 ) {
-    let detector = match FaceDetector::new(&detector_model, detector_threshold) {
+    let detector = match FaceDetector::new(&config.detector_model_path(), config.detector_threshold()) {
         Ok(d) => d,
         Err(e) => {
             let _ = tx.try_send(PreviewEvent::Unavailable(format!(
@@ -125,7 +118,8 @@ fn capture_loop(
 
     while !shutdown.load(Ordering::Relaxed) {
         if camera.is_none() {
-            match Camera::open(&device) {
+            // As face unlock does, so that this shows why it would refuse a camera.
+            match config.open_camera() {
                 Ok(c) => camera = Some(c),
                 Err(e) => {
                     let _ = tx.try_send(PreviewEvent::Unavailable(format!("{e}")));
