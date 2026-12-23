@@ -7,6 +7,16 @@ with a security pass over the whole tree.
 
 ### Security
 
+- **Only the face is matched, not the room.** The recogniser used to get the
+  whole picture. On the reference camera, pictures with the user's face covered
+  still scored a median of 0.85 against pictures from the same recording, with a
+  pass mark of 0.60: another person at the same desk might have been accepted.
+  The largest face is now found, straightened by its eyes, nose and mouth, and
+  cropped. Scores of the same user, medians against five normal-light frames:
+  0.98 in normal light, 0.96 in dim light, 0.84 with glasses, 0.92 while moving
+  closer and back. This is not a liveness check.
+  **Everyone must enrol again**; saved faces of earlier versions are refused.
+
 Three issues combined into a local privilege escalation on a deployed system.
 
 - **Face templates are no longer writable by unprivileged users.**
@@ -17,8 +27,7 @@ Three issues combined into a local privilege escalation on a deployed system.
   then authenticate as it at the login screen. Equally, because each user owned
   their own template, code running as them could substitute an attacker's face
   and escalate through their next `sudo`. The store is now root-owned `0700`
-  with templates at `0600`; `deploy.sh` re-secures an existing store in place,
-  so nobody has to enrol again.
+  with templates at `0600`; `deploy.sh` re-secures an existing store in place.
 - **The PAM path no longer trusts user-writable configuration.**
   `FaceAuthConfig::load_for_auth` reads only `/etc/face-auth.toml`, then applies
   the user's own config as a strictly narrowing overlay: `threshold` and
@@ -257,8 +266,8 @@ Three issues combined into a local privilege escalation on a deployed system.
   at load. That is paid once per unlock and repaid within the first attempt.
 
   Verified numerically equivalent: encoding a fixed input before and after gives
-  cosine similarity 1.0000000000, max element difference 2.4e-7. **Existing
-  enrolled templates remain valid.**
+  cosine similarity 1.0000000000, max element difference 2.4e-7. This
+  change alone did not invalidate enrolled templates.
 - **`scan_interval_ms` now defaults to 0** (was 200). It was pure sleep between
   attempts. The loop cannot spin — the camera delivers 15 fps and one attempt
   costs ~235 ms of inference — so the delay bought nothing and cost most of a

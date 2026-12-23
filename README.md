@@ -30,7 +30,7 @@ Improvements merged from [SamVivan1/authFace](https://github.com/SamVivan1/authF
 | **Multi-IR-camera support** | Returned the *first* IR-named device in `/sys/class/video4linux` | Collects all IR candidates and uses the first that **actually opens** as a GREY capture device |
 | **Distro-aware PAM** | Only Fedora (`pam_selinux_permit.so` insertion point) | Also handles Ubuntu/Debian `gdm-password` (`#%PAM-1.0`) |
 | **PAM `quiet` flag** | no `quiet` | `pam_exec.so quiet` suppresses `pam_exec` chatter |
-| **Detector model download** | Required `models/version-slim-320.onnx` to be present | `deploy.sh` fetches it (now pinned to a commit and SHA-256 verified) |
+| **Detector model download** | Had to be placed in `models/` by hand | `deploy.sh` fetches it and verifies its SHA-256 |
 | **Lock screen scan indicator** | None (silent scan) | `face-auth` writes a status file; a GNOME Shell extension renders scanning/ok/fail |
 
 Followed by a security pass over the whole tree — see [CHANGELOG.md](CHANGELOG.md)
@@ -45,8 +45,9 @@ for the full list. The changes that affect how you use it:
 - **`face-auth` requires `PAM_USER`** rather than falling back to `USER`,
   `LOGNAME` or `id -un`, and refuses remote (`PAM_RHOST`) sessions.
 
-Upgrading re-secures an existing template store in place, so **no re-enrolment
-is needed**.
+**Enrol again after upgrading:** `sudo face-enroll --user $USER`. Earlier
+versions compared the whole picture, including the room behind you, so their
+saved faces are no longer accepted. Until then, use your password.
 
 ## Features
 
@@ -236,7 +237,7 @@ sudo ./deploy.sh
 |------|------|---------|
 | Build | Uses the build in `target/` if it is newer than the sources, otherwise runs `cargo` | Stops if the binaries are missing or outdated and there is no `cargo`. Set `FACE_AUTH_FORCE_BUILD=1` to always rebuild |
 | Binaries | Installs to `/usr/local/bin` | `face-auth`, `face-enroll` and `face-wallet` |
-| Detection model | Downloads `version-slim-320.onnx` if missing | From Ultra-Light-Fast-Generic-Face-Detector-1MB upstream |
+| Detection model | Installs `det_500m.onnx` if missing | From the same InsightFace package as the recognition model |
 | Recog. model | Downloads from InsightFace | `w600k_mbf.onnx` (~13 MB) to `/usr/local/share/face-auth/` |
 | Config | Installs default config | `/etc/face-auth.toml` |
 | PAM | Patches PAM service files | Adds `sufficient` `pam_exec.so quiet` to `sudo`, `gdm-password`, `swaylock` |
@@ -359,6 +360,9 @@ sudo face-enroll --user $USER
 # Append new embeddings to improve recognition across lighting/angles
 sudo face-enroll --improve --user $USER
 ```
+
+Look at the camera, at the distance you normally use. If you wear glasses only
+sometimes, enrol without them, put them on, and run the second command.
 
 CLI options: `--frames`, `--interval`, `--device`, `--threshold`, `--model`,
 `--embeddings-dir`, `--improve`, `-v`.
@@ -707,9 +711,9 @@ face-auth (static binary)
   ├─ Load /etc/face-auth.toml + strictly-narrowing user overlay
   ├─ V4L2 capture from IR camera (640×400 GREY, auto-detected /dev/videoN)
   │   └─ poll() with 5s timeout — exits cleanly if camera hangs
-  ├─ Histogram equalization
-  ├─ Face detection (RetinaFace-derived ONNX model)
-  ├─ Resize to 112×112, normalize to [-1, 1]
+  ├─ Find the largest face, its eyes, nose and mouth (SCRFD)
+  ├─ Straighten the face and crop everything else away (112×112)
+  ├─ Normalize to [-1, 1]
   ├─ tract-onnx inference (MobileFaceNet, 512-d embedding)
   ├─ Cosine similarity vs stored embeddings (default threshold 0.6)
   └─ Exit 0 (match), 1 (no match) or 2 (setup error or declined session)
@@ -723,13 +727,17 @@ face-auth (static binary)
 
 ## Model
 
-Uses InsightFace **`w600k_mbf.onnx`** (MobileFaceNet @ WebFace600K, ~13 MB, 512-d output)
-from the `buffalo_sc` model pack, plus **`version-slim-320.onnx`** for face detection.
-Licensed under MIT (InsightFace is MIT-licensed).
+Uses two models from InsightFace's `buffalo_sc` package:
 
-The recognition model is **not bundled** in this repository. `deploy.sh` downloads it from
-InsightFace's official GitHub releases and verifies the SHA-256 checksum. The detection
-model is auto-downloaded from the Ultra-Light-Fast-Generic-Face-Detector-1MB repository.
+- **`w600k_mbf.onnx`** (MobileFaceNet @ WebFace600K, ~13 MB, 512-d output) compares faces.
+- **`det_500m.onnx`** (SCRFD, ~2.5 MB) finds a face and five points on it.
+
+Neither is bundled in this repository. `deploy.sh` downloads the package from
+InsightFace's GitHub releases and verifies the SHA-256 checksum of each model.
+
+**The models are not MIT-licensed.** InsightFace's code is, but
+[its README](https://github.com/deepinsight/insightface#license) says that its trained
+models are "available for non-commercial research purposes only".
 
 ## SELinux
 
@@ -897,8 +905,7 @@ A user config may only make matching *stricter*. To loosen it, lower
   requires custom udev device types.
 - **x86_64 only:** V4L2 ioctl numbers and struct layouts are hardcoded.
   ARM/aarch64 requires switching to the `v4l` crate.
-- **Model integrity:** both ONNX models are pinned by SHA-256 and the detector
-  URL is pinned to a commit, not a branch. `deploy.sh` aborts on mismatch.
+- **Model integrity:** both ONNX models are pinned by SHA-256 and `deploy.sh` aborts on mismatch.
 
 ## Project Structure
 
@@ -909,12 +916,13 @@ authFace/
       src/
         capture.rs           # V4L2 capture + poll() timeout + IR camera auto-detect
         config.rs            # Layered config + narrowing overlay for PAM + per-user load
-        detector.rs          # Face detection (RetinaFace-based ONNX model)
+        align.rs             # Straighten a face and crop everything else away
+        detector.rs          # Find the largest face and its landmarks (SCRFD)
         error.rs             # Error types
         illuminator.rs       # Turns on the IR light of Windows Hello cameras
         inference.rs         # tract-onnx model loading + encoding
         lib.rs               # FaceAuth struct, auth + enroll + scan
-        preprocess.rs        # Histogram equalize, resize, normalize
+        preprocess.rs        # Normalize for the recogniser; equalize for the preview
         storage.rs           # Binary embedding I/O (versioned, atomic, 0600)
         user.rs              # NSS lookup + username validation
         verify.rs            # Cosine similarity
@@ -957,5 +965,4 @@ authFace/
 MIT
 
 This is a fork of [pfalkingham/authFace](https://github.com/pfalkingham/authFace) (MIT). The
-facial recognition model is InsightFace's `w600k_mbf.onnx` (MIT) and the face detector is
-`version-slim-320.onnx` (MIT).
+models it downloads are InsightFace's and have [their own terms](#model).

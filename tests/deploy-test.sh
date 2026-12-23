@@ -52,7 +52,7 @@ cover() {
     mkdir -p "$BOX/local/share/face-auth"
     # Models already in place, so nothing is downloaded.
     echo stub >"$BOX/local/share/face-auth/w600k_mbf.onnx"
-    echo stub >"$BOX/local/share/face-auth/version-slim-320.onnx"
+    echo stub >"$BOX/local/share/face-auth/det_500m.onnx"
 
     mount -t overlay overlay -o "userxattr,lowerdir=/etc,upperdir=$BOX/etc,workdir=$BOX/etc.work" /etc
     mount -t overlay overlay -o "userxattr,lowerdir=/usr/share,upperdir=$BOX/share,workdir=$BOX/share.work" /usr/share
@@ -494,13 +494,62 @@ case_failed_download_keeps_pam() {
 
 case_failed_checksum_keeps_pam() {
     unlock_installed
-    rm /usr/local/share/face-auth/version-slim-320.onnx
+    rm /usr/local/share/face-auth/det_500m.onnx
     mkdir "$REPO/models"
-    echo "wrong model" >"$REPO/models/version-slim-320.onnx"
+    echo "wrong model" >"$REPO/models/det_500m.onnx"
     deploy
     expect_failure
     said "checksum mismatch"
     pam_unchanged
+}
+
+case_old_detector_is_removed() {
+    installed
+    echo old >/usr/local/share/face-auth/version-slim-320.onnx
+    deploy
+    expect_status 0
+    present /usr/local/share/face-auth/det_500m.onnx
+    absent /usr/local/share/face-auth/version-slim-320.onnx
+}
+
+# A failed upgrade must not take away what the installed version needs.
+case_failed_checksum_keeps_old_detector() {
+    installed
+    echo old >/usr/local/share/face-auth/version-slim-320.onnx
+    rm /usr/local/share/face-auth/det_500m.onnx
+    mkdir "$REPO/models"
+    echo "wrong model" >"$REPO/models/det_500m.onnx"
+    deploy
+    expect_failure
+    present /usr/local/share/face-auth/version-slim-320.onnx
+}
+
+case_pinned_old_detector_is_reported() {
+    installed
+    # This computer's own file, if it has one, belongs to the real root.
+    rm -f /etc/face-auth.toml
+    echo 'detector_model_path = "/usr/local/share/face-auth/version-slim-320.onnx"' >/etc/face-auth.toml
+    cp /etc/face-auth.toml "$BOX/before"
+    deploy
+    expect_status 0
+    said "warning:.*remove.*detector_model_path.*/etc/face-auth.toml"
+    same /etc/face-auth.toml "$BOX/before"
+}
+
+case_old_saved_face_is_reported() {
+    installed
+    not_said "older version"
+    mkdir -p /var/lib/face-auth/anna
+    printf '\1\0\0\0rest' >/var/lib/face-auth/anna/embeddings.bin
+    cp /var/lib/face-auth/anna/embeddings.bin "$BOX/before"
+    deploy
+    expect_status 0
+    said "warning:.*anna.*older version"
+    said "sudo face-enroll --user anna"
+    same /var/lib/face-auth/anna/embeddings.bin "$BOX/before"
+    printf '\2\0\0\0rest' >/var/lib/face-auth/anna/embeddings.bin
+    deploy
+    not_said "older version"
 }
 
 case_backups_never_contain_our_line() {

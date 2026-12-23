@@ -1,14 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# Both models are in InsightFace's buffalo_sc package.
 MODEL_URL="https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip"
 MODEL_CHECKSUM="9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f"
-
-# Pinned to the commit that introduced the file, not to a moving branch: a
-# `master` URL silently changes what gets installed. The checksum is the real
-# gate; the pin keeps it from breaking on an unrelated upstream commit.
-DETECTOR_URL="https://raw.githubusercontent.com/Linzaer/Ultra-Light-Fast-Generic-Face-Detector-1MB/0f9ca4a9fc80170fd505168fd1132b837141f7df/models/onnx/version-slim-320.onnx"
-DETECTOR_CHECKSUM="e9adbd0f920ddcce9368434c4d34d72520dc0c19b526fd44b4ef49bde2c3b1a8"
+DETECTOR_CHECKSUM="5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a"
 
 BIN_DIR="/usr/local/bin"
 SHARE_DIR="/usr/local/share/face-auth"
@@ -217,45 +213,35 @@ fetch() {
     return 1
 }
 
-echo "Installing model..."
-MODEL_NAME="w600k_mbf.onnx"
-if [ -f "$SHARE_DIR/$MODEL_NAME" ]; then
-    echo "Model already installed at $SHARE_DIR/$MODEL_NAME"
-elif [ -f "models/$MODEL_NAME" ]; then
-    verify "models/$MODEL_NAME" "$MODEL_CHECKSUM" || exit 1
-    install -Dm644 "models/$MODEL_NAME" "$SHARE_DIR/$MODEL_NAME"
-    echo "Installed model from models/$MODEL_NAME"
-else
-    echo "Downloading model from InsightFace..."
-    fetch "$MODEL_URL" "$WORK_DIR/buffalo_sc.zip" \
-        "  mkdir -p models
+# install_model <name> <expected-sha256> — from models/ if there, or else from
+# the package, which is downloaded at most once.
+install_model() {
+    local name="$1" want="$2" source="models/$1"
+    if [ -f "$SHARE_DIR/$name" ]; then
+        echo "$name is already installed"
+        return 0
+    fi
+    if [ ! -f "$source" ]; then
+        source="$WORK_DIR/$name"
+        if [ ! -f "$WORK_DIR/buffalo_sc.zip" ]; then
+            echo "Downloading models from InsightFace..."
+            fetch "$MODEL_URL" "$WORK_DIR/buffalo_sc.zip" \
+                "  mkdir -p models
   curl -fL -o /tmp/buffalo_sc.zip '$MODEL_URL'
-  unzip -j /tmp/buffalo_sc.zip $MODEL_NAME -d models/" || exit 1
-    unzip -oq "$WORK_DIR/buffalo_sc.zip" -d "$WORK_DIR/"
-    verify "$WORK_DIR/$MODEL_NAME" "$MODEL_CHECKSUM" || exit 1
-    install -Dm644 "$WORK_DIR/$MODEL_NAME" "$SHARE_DIR/$MODEL_NAME"
-    echo "Model downloaded and installed"
-fi
+  unzip -j /tmp/buffalo_sc.zip '*.onnx' -d models/" || return 1
+        fi
+        unzip -ojq "$WORK_DIR/buffalo_sc.zip" "*$name" -d "$WORK_DIR/" || return 1
+    fi
+    verify "$source" "$want" || return 1
+    install -Dm644 "$source" "$SHARE_DIR/$name"
+    echo "Installed $name"
+}
 
-echo "Installing face detector model..."
-DETECTOR_NAME="version-slim-320.onnx"
-if [ -f "$SHARE_DIR/$DETECTOR_NAME" ]; then
-    echo "Detector model already installed at $SHARE_DIR/$DETECTOR_NAME"
-elif [ -f "models/$DETECTOR_NAME" ]; then
-    verify "models/$DETECTOR_NAME" "$DETECTOR_CHECKSUM" || exit 1
-    install -Dm644 "models/$DETECTOR_NAME" "$SHARE_DIR/$DETECTOR_NAME"
-    echo "Installed detector model from models/$DETECTOR_NAME"
-else
-    echo "Downloading face detector model..."
-    fetch "$DETECTOR_URL" "$WORK_DIR/$DETECTOR_NAME" \
-        "  mkdir -p models
-  curl -fL -o models/$DETECTOR_NAME '$DETECTOR_URL'" || exit 1
-    verify "$WORK_DIR/$DETECTOR_NAME" "$DETECTOR_CHECKSUM" || exit 1
-    install -Dm644 "$WORK_DIR/$DETECTOR_NAME" "$SHARE_DIR/$DETECTOR_NAME"
-    echo "Detector model downloaded and installed"
-    echo "Note: if face-auth reports that this model will not load, simplify it:"
-    echo "  python3 -m onnxsim $SHARE_DIR/$DETECTOR_NAME $SHARE_DIR/$DETECTOR_NAME"
-fi
+echo "Installing models..."
+install_model w600k_mbf.onnx "$MODEL_CHECKSUM" || exit 1
+install_model det_500m.onnx "$DETECTOR_CHECKSUM" || exit 1
+# The detector of earlier versions. Only now that its replacement is in place.
+rm -f "$SHARE_DIR/version-slim-320.onnx"
 
 echo "Installing config..."
 if [ -f "$CONFIG_DIR/face-auth.toml" ]; then
@@ -306,6 +292,10 @@ warn() {
     echo "Warning: $1"
     WARNINGS+=("Warning: $1")
 }
+
+if grep -qE '^[[:space:]]*detector_model_path[[:space:]]*=.*version-slim-320' "$CONFIG_DIR/face-auth.toml"; then
+    warn "remove the detector_model_path line from $CONFIG_DIR/face-auth.toml. It names the detector of an earlier version, and face unlock does not work until it is gone."
+fi
 
 login_manager_present() {
     local service dir
@@ -391,15 +381,14 @@ echo "Securing embeddings directory..."
 install -d -o root -g root -m 0700 "$VAR_DIR"
 
 if [ -n "$(find "$VAR_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
-    # Existing templates are kept; only their ownership and modes change, so
-    # nobody has to enrol again after upgrading.
+    # Existing templates are kept; only their ownership and modes change.
     #
     # This directory may have been world-writable before this release, so treat
     # what is in it as untrusted. Anything that is not a regular file or a
     # directory (symlinks especially) is removed first: `chown -R` dereferences
     # symlinks, so a planted link could otherwise redirect it at a file
     # elsewhere on the system.
-    echo "Re-securing existing templates (no re-enrolment needed)..."
+    echo "Re-securing existing templates..."
 
     STRAY="$(find "$VAR_DIR" -mindepth 1 ! -type d ! -type f -print 2>/dev/null || true)"
     if [ -n "$STRAY" ]; then
@@ -412,6 +401,15 @@ if [ -n "$(find "$VAR_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ];
     find "$VAR_DIR" -mindepth 1 \( -type d -o -type f \) -exec chown -h root:root {} +
     find "$VAR_DIR" -mindepth 1 -type d -exec chmod 0700 {} +
     find "$VAR_DIR" -mindepth 1 -type f -exec chmod 0600 {} +
+
+    # Version 1 files hold the whole picture instead of the face.
+    for store in "$VAR_DIR"/*/embeddings.bin; do
+        [ -f "$store" ] || continue
+        if [ "$(od -An -tu4 -N4 "$store" | tr -d ' ')" = 1 ]; then
+            account="$(basename "$(dirname "$store")")"
+            warn "the saved face of $account is from an older version and is no longer accepted. Until it is enrolled again, use the password: sudo face-enroll --user $account"
+        fi
+    done
 
     echo "If this system had the old world-writable store and you want to be"
     echo "certain no one planted a template, purge and re-enrol:"
