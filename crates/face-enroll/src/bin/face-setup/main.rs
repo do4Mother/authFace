@@ -3,6 +3,7 @@
 //! Takes a single word, and works for the user who called pkexec. `status` is allowed
 //! without a password, so there must never be a way to pass it a path or a name.
 
+mod journal;
 mod login;
 mod page;
 mod prompt;
@@ -49,10 +50,15 @@ fn main() {
 
     let mut page = Page::new(std::io::stdout(), BufReader::new(std::io::stdin()));
     watch(&page, user.uid);
-    let end = session(word, &user, &mut page).unwrap_or_else(|e| {
-        eprintln!("{e:#}");
-        reason(&e)
-    });
+    journal::write(&format!("{word} for user {}: started", user.name));
+    let (end, detail) = match session(word, &user, &mut page) {
+        Ok(end) => (end, String::new()),
+        Err(e) => {
+            eprintln!("{e:#}");
+            (reason(&e), format!(" ({e:#})"))
+        }
+    };
+    journal::write(&format!("{word} for user {}: {end}{detail}", user.name));
     // The page may be gone. What was saved is saved.
     let _ = page.line(&format!("end {end}"));
     std::process::exit(if ["registered", "match"].contains(&end) { 0 } else { 1 });
@@ -86,6 +92,7 @@ fn watch<W: Write>(page: &Page<W>, uid: u32) {
             }
         }
         std::thread::sleep(PATIENCE);
+        journal::write("ended, since it did not stop by itself");
         std::process::exit(1);
     });
 }

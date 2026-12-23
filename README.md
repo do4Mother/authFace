@@ -409,7 +409,8 @@ green. Once five of the eight directions are done you can also press **Finish**.
 - It refuses to register if the PAM service of the password prompt, `polkit-1`, names
   authFace or Howdy. Otherwise whoever passes for you could register themselves. It
   cannot recognise other face programs, so do not add one there.
-- If something goes wrong, the details are in `journalctl --user`.
+- The system log says who registered, added or tested, and how it ended, without
+  pictures: `sudo journalctl -t face-setup`.
 
 ### In the GTK app
 

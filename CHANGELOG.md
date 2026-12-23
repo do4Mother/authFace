@@ -102,7 +102,7 @@ Three issues combined into a local privilege escalation on a deployed system.
 - **A Face Unlock page in KDE System Settings**, installed with `sudo ./deploy-kde.sh`.
   Register your face by moving your head in a circle, add another look, and test it.
   The registered face stays until a new one is complete. Each of these asks for an
-  administrator's password. `sudo ./uninstall.sh --kde` removes the page.
+  administrator's password and leaves a line in the system log. `sudo ./uninstall.sh --kde` removes the page.
 - **Face login for Plasma Login Manager and SDDM** on Arch-family systems. Press
   Enter on an empty password to scan; a typed password is checked at once, with
   no scan. A new PAM module, `pam_authface.so`, runs `face-auth`, and
