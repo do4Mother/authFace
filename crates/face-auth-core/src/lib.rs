@@ -76,7 +76,7 @@ impl FaceAuth {
         let mut frame = frame;
         crate::preprocess::histogram_equalize(&mut frame);
 
-        if !self.detector.detect(&frame)? {
+        if self.detector.find_face(&frame)?.is_none() {
             return Err(FaceAuthError::NoFaceDetected.into());
         }
 
@@ -179,7 +179,7 @@ impl FaceAuth {
             let mut frame = frame;
             crate::preprocess::histogram_equalize(&mut frame);
 
-            if !self.detector.detect(&frame)? {
+            if self.detector.find_face(&frame)?.is_none() {
                 nap(deadline);
                 continue;
             }
@@ -227,7 +227,7 @@ impl FaceAuth {
             let mut frame = frame;
             crate::preprocess::histogram_equalize(&mut frame);
 
-            if !self.detector.detect(&frame)? {
+            if self.detector.find_face(&frame)?.is_none() {
                 progress(EnrollProgress::NoFace);
                 std::thread::sleep(Duration::from_millis(interval_ms));
                 continue;

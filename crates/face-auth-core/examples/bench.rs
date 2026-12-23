@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     let encoder_load = t.elapsed();
 
     let t = Instant::now();
-    let mut detector = FaceDetector::new(&config.detector_model_path(), config.detector_threshold())?;
+    let detector = FaceDetector::new(&config.detector_model_path(), config.detector_threshold())?;
     let detector_load = t.elapsed();
 
     let t = Instant::now();
@@ -67,7 +67,7 @@ fn main() -> anyhow::Result<()> {
         let t_eq = t.elapsed();
 
         let t = Instant::now();
-        let found = detector.detect(&frame)?;
+        let found = detector.find_face(&frame)?.is_some();
         let t_detect = t.elapsed();
 
         if !found {
