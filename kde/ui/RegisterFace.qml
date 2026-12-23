@@ -14,6 +14,8 @@ FocusScope {
     // Why it stopped, when stage is "failed".
     property string failure: ""
     property bool retryHelps: true
+    property string doneText: "Your face is registered"
+    property bool canFinish: false
     property alias headX: ring.headX
     property alias headY: ring.headY
     property alias directions: ring.directions
@@ -23,7 +25,7 @@ FocusScope {
     readonly property int directionsDone: directions.filter(d => d).length
     readonly property string instruction: {
         if (stage === "failed") return failure;
-        if (stage === "done") return "Your face is registered";
+        if (stage === "done") return doneText;
         if (problem !== "") return problem;
         switch (stage) {
         case "find": return "Place your face in the frame";
@@ -36,6 +38,7 @@ FocusScope {
     signal closeRequested()
     signal retryRequested()
     signal straightOnlyRequested()
+    signal finishRequested()
 
     onInstructionChanged: message.Accessible.announce(instruction)
     onDirectionsDoneChanged: if (stage === "circle" && directionsDone > 0)
@@ -84,9 +87,14 @@ FocusScope {
             }
             Item { Layout.fillWidth: true }
             QQC2.Button {
-                visible: page.stage === "straight" || page.stage === "circle"
+                visible: !page.canFinish && (page.stage === "straight" || page.stage === "circle")
                 text: "I cannot move my head"
                 onClicked: page.straightOnlyRequested()
+            }
+            QQC2.Button {
+                visible: page.canFinish && page.stage === "circle"
+                text: "Finish"
+                onClicked: page.finishRequested()
             }
             QQC2.Button {
                 visible: page.stage === "failed" && page.retryHelps

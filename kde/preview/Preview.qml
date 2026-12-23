@@ -153,9 +153,11 @@ QQC2.ApplicationWindow {
         anchors.fill: parent
         focus: true
         speed: [Kirigami.Units.longDuration / 200, 1, 0][pace.currentIndex]
+        canFinish: directionsDone >= 5
         problem: window.wrong.stops ? "" : window.wrong.text ?? ""
         onCloseRequested: window.close()
         onRetryRequested: window.restart()
+        onFinishRequested: { page.headX = page.headY = 0; page.stage = "done"; }
         onStraightOnlyRequested: {
             window.straightOnly = true;
             window.step = 0;

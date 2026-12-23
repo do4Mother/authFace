@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Description": "Register your face to unlock this computer",
+        "FormFactors": ["desktop"],
+        "Icon": "camera-web",
+        "Name": "Face Unlock"
+    },
+    "X-KDE-Keywords": "face,face unlock,unlock,login,camera,infrared,biometric,authface,hello",
+    "X-KDE-System-Settings-Parent-Category": "security-privacy",
+    "X-KDE-Weight": 60
+}
