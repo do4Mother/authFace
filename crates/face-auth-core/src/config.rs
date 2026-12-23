@@ -349,7 +349,12 @@ fn read_user_overlay(path: &Path) -> Option<FaceAuthConfig> {
         .map_err(|e| tracing::debug!("no readable user config at {}: {e}", path.display()))
         .ok()?;
 
-    match toml::from_str::<FaceAuthConfig>(&contents) {
+    // Not up to the user, so a bad value must not void the rest of the file.
+    let overlay = toml::from_str::<toml::Table>(&contents).and_then(|mut table| {
+        table.remove("liveness");
+        table.try_into::<FaceAuthConfig>()
+    });
+    match overlay {
         Ok(cfg) => Some(cfg),
         Err(e) => {
             tracing::warn!("ignoring malformed user config {}: {e}", path.display());
@@ -405,6 +410,17 @@ mod tests {
         for other in ["\"yes\"", "\"\"", "true", "1"] {
             assert!(read(&format!("liveness = {other}")).is_err(), "{other}");
         }
+    }
+
+    #[test]
+    fn bad_liveness_does_not_void_a_user_config() {
+        let path = std::env::temp_dir().join(format!("authface-liveness-{}", std::process::id()));
+        for value in ["\"strict\"", "true", "\"on\"", "\"log\""] {
+            std::fs::write(&path, format!("threshold = 0.8\nliveness = {value}\n")).unwrap();
+            let overlay = read_user_overlay(&path).expect(value);
+            assert_eq!((overlay.threshold, overlay.liveness), (Some(0.8), None), "{value}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

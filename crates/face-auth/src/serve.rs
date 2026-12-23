@@ -5,8 +5,10 @@
 //! kernel says who it is, and logind whether that user is at this machine.
 
 use crate::protocol::Verdict;
+use face_auth_core::handover::Handover;
+use face_auth_core::limit::LIMIT_DIR;
 use face_auth_core::liveness::PASS_MARK;
-use face_auth_core::{user, FaceAuth, FaceAuthConfig, Measurement};
+use face_auth_core::{user, Ended, FaceAuth, FaceAuthConfig, Measurement};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::Shutdown;
@@ -220,14 +222,24 @@ fn scan_and_log(
             return Verdict::NoVerdict;
         }
     };
-    let mut logged = false;
-    let result = scan(&name, stop, &mut || {
+    tell(&name, send, &mut |on_match| scan(&name, stop, on_match))
+}
+
+/// Logs the result of `scan` and returns the verdict. If `scan` reports a match
+/// before it returns, both happen at that moment.
+fn tell(
+    name: &str,
+    send: &mut dyn FnMut(Verdict),
+    scan: &mut dyn FnMut(&mut dyn FnMut()) -> ScanResult,
+) -> Verdict {
+    let mut told = false;
+    let result = scan(&mut || {
         send(Verdict::Match);
-        log(&name, &Ok(Some(true)));
-        logged = true;
+        log(name, &Ok(Some(true)));
+        told = true;
     });
-    if !logged {
-        log(&name, &result);
+    if !told {
+        log(name, &result);
     }
     verdict(&result)
 }
@@ -235,8 +247,17 @@ fn scan_and_log(
 /// The camera is closed again when this returns. That can be seconds after a match,
 /// and then `on_match` has been called.
 fn scan(name: &str, stop: &dyn Fn() -> bool, on_match: &mut dyn FnMut()) -> ScanResult {
+    let asked = Instant::now();
+    // The scan before this one may only be measuring, and then it makes way.
+    let handover = Handover::new(Path::new(LIMIT_DIR));
+    let waiting = || {
+        handover.ask();
+        stop()
+    };
     // Before the configuration, because choosing a camera opens it.
-    let lock = lock(Path::new(LOCK_PATH), LOCK_PATIENCE, stop)?;
+    let lock = lock(Path::new(LOCK_PATH), LOCK_PATIENCE, &waiting);
+    handover.clear();
+    let lock = lock?;
     let Some(_lock) = lock else {
         return Ok(None);
     };
@@ -244,26 +265,37 @@ fn scan(name: &str, stop: &dyn Fn() -> bool, on_match: &mut dyn FnMut()) -> Scan
     let (window, interval) = (config.scan_duration_ms(), config.scan_interval_ms());
     let mut auth = FaceAuth::for_login(config, name).map_err(|e| format!("init error: {e:#}"))?;
     let terminated = || TERMINATED.load(Ordering::Relaxed);
+    let mut answered = Duration::ZERO;
+    let mut on_match = || {
+        on_match();
+        answered = asked.elapsed();
+    };
     let (matched, measured) = auth
-        .authenticate_scan_measured(name, window, interval, stop, on_match, &terminated)
+        .authenticate_scan_measured(name, window, interval, stop, &mut on_match, &terminated)
         .map_err(|e| format!("{e:#}"))?;
     if let Some(measured) = measured {
-        let _ = writeln!(io::stderr(), "{}", measurement_line(name, &measured));
+        let _ = writeln!(io::stderr(), "{}", measurement_line(name, answered, &measured));
     }
     Ok(matched)
 }
 
 /// Numbers only. See `liveness` in the configuration.
-fn measurement_line(user: &str, measured: &Measurement) -> String {
-    let outcome = match measured.passed_after {
-        Some(after) => format!("would pass after {:.1} s", after.as_secs_f32()),
-        None => "would NOT pass".to_string(),
+fn measurement_line(user: &str, answered: Duration, measured: &Measurement) -> String {
+    let watched = measured.watched.as_secs_f32();
+    let outcome = match (measured.passed_after, &measured.ended) {
+        (Some(after), _) => format!("would pass after {:.1} s", after.as_secs_f32()),
+        (None, Ended::CutShort(reason)) => {
+            let reason = reason.replace(char::is_control, " ");
+            format!("INCOMPLETE after {watched:.1} s ({reason})")
+        }
+        (None, _) => format!("would NOT pass within {watched:.1} s"),
     };
     format!(
         "movement check for user {user} (not used yet): {outcome}, nose moved {:.2} of {PASS_MARK:.2}, \
-         face matched after {:.1} s, {} pictures, {} restarts",
+         face matched after {:.1} s, screen answered after {:.1} s, {} pictures, {} restarts",
         measured.moved,
         measured.matched_after.as_secs_f32(),
+        answered.as_secs_f32(),
         measured.pictures,
         measured.restarts,
     )
@@ -491,14 +523,36 @@ mod tests {
             moved: 0.213,
             pictures: 17,
             restarts: 1,
+            watched: Duration::from_millis(5640),
+            ended: Ended::Passed,
         };
+        let line = |measured: &_| measurement_line("alice", Duration::from_millis(910), measured);
         assert_eq!(
-            measurement_line("alice", &measured),
+            line(&measured),
             "movement check for user alice (not used yet): would pass after 2.3 s, \
-             nose moved 0.21 of 0.18, face matched after 0.6 s, 17 pictures, 1 restarts"
+             nose moved 0.21 of 0.18, face matched after 0.6 s, screen answered after 0.9 s, \
+             17 pictures, 1 restarts"
         );
         measured.passed_after = None;
-        assert!(measurement_line("alice", &measured).contains("would NOT pass, "));
+        measured.ended = Ended::TimeUp;
+        assert!(line(&measured).contains("would NOT pass within 5.6 s, "));
+        measured.ended = Ended::CutShort("camera\ngone".to_string());
+        assert!(line(&measured).contains("INCOMPLETE after 5.6 s (camera gone), "));
+    }
+
+    #[test]
+    fn a_match_is_sent_before_the_scan_returns() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = tell("alice", &mut |v| sent.borrow_mut().push(v), &mut |on_match| {
+            on_match();
+            assert_eq!(*sent.borrow(), [Verdict::Match]);
+            Ok(Some(true))
+        });
+        assert_eq!(result, Verdict::Match);
+        sent.borrow_mut().clear();
+        let result = tell("alice", &mut |v| sent.borrow_mut().push(v), &mut |_| Ok(Some(false)));
+        assert_eq!(result, Verdict::NoMatch);
+        assert!(sent.borrow().is_empty());
     }
 
     #[test]

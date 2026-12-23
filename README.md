@@ -875,16 +875,22 @@ liveness = "log"
 ```
 
 The KDE lock screen then unlocks as usual, and the camera and its infrared light stay
-on for up to 5 seconds more. If you lock the screen again within that time, the next
-scan waits for it. `sudo` and login managers are not measured. To see the results:
+on for up to 5 seconds more, or until the movement is enough. If you lock the screen
+again or run `sudo` within that time, the measurement stops and hands over the camera.
+The settings app and `face-enroll` do not ask for it: they find the camera in use
+until the time is over. `sudo` and login managers are not measured. To see the results:
 
 ```bash
 sudo journalctl -u 'face-auth@*' | grep "movement check"
 ```
 
-They are numbers only; no picture is kept. By calculation, a flat photo reaches at
-most half the pass mark when it is tilted up to 45 degrees, but one that is strongly
-bent and tilted can pass. No real infrared print has been tried.
+They are numbers only; no picture is kept. INCOMPLETE means that the measurement was
+cut short, which says nothing about the check. It ends once the pass mark is reached,
+so the results cannot show whether you would also reach a higher one.
+
+By calculation, a flat photo 30 cm away or further reaches at most half the pass mark
+when it is tilted up to 45 degrees. A strongly bent and tilted one, a very close one,
+and several photos shown in turn can pass. No real infrared print has been tried.
 
 ### Which camera will it use?
 

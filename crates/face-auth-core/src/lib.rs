@@ -3,6 +3,7 @@ pub mod capture;
 pub mod config;
 pub mod detector;
 pub mod error;
+pub mod handover;
 mod illuminator;
 pub mod inference;
 pub mod limit;
@@ -20,6 +21,7 @@ pub use crate::config::FaceAuthConfig;
 use crate::config::Liveness;
 use crate::detector::{assess_frame, FaceDetector, FrameQuality};
 use crate::error::FaceAuthError;
+use crate::handover::Handover;
 use crate::inference::FaceEncoder;
 use crate::limit::{Attempt, ScanLimit};
 use crate::liveness::Movement;
@@ -62,13 +64,36 @@ pub struct Measurement {
     /// Those with a matching face.
     pub pictures: u32,
     pub restarts: u32,
+    pub watched: Duration,
+    pub ended: Ended,
 }
+
+/// Why a measurement ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    Passed,
+    TimeUp,
+    /// Before its time, so not passing means nothing.
+    CutShort(String),
+}
+
+/// What to do after a match with `liveness = "log"`.
+struct Measure<'a> {
+    on_match: &'a mut dyn FnMut(),
+    stop: &'a dyn Fn() -> bool,
+}
+
+/// How long a scan asks a measurement for the camera.
+const HANDOVER_PATIENCE: Duration = Duration::from_millis(1500);
+const HANDOVER_RETRY: Duration = Duration::from_millis(50);
 
 pub struct FaceAuth {
     config: FaceAuthConfig,
     encoder: FaceEncoder,
     detector: FaceDetector,
     limit: Option<ScanLimit>,
+    /// Only with a limit and `liveness = "log"`.
+    handover: Option<Handover>,
 }
 
 impl FaceAuth {
@@ -76,7 +101,7 @@ impl FaceAuth {
         config.validate()?;
         let encoder = FaceEncoder::new(&config.model_path())?;
         let detector = FaceDetector::new(&config.detector_model_path(), config.detector_threshold())?;
-        Ok(Self { config, encoder, detector, limit: None })
+        Ok(Self { config, encoder, detector, limit: None, handover: None })
     }
 
     /// For letting `user` in: scans count towards the limit on failed ones.
@@ -90,7 +115,8 @@ impl FaceAuth {
     fn with_limit(config: FaceAuthConfig, user: &str, dir: &Path) -> Result<Self> {
         let limit = ScanLimit::new(dir, user)?;
         limit.check(limit::now)?;
-        Ok(Self { limit: Some(limit), ..Self::new(config)? })
+        let handover = (config.liveness() == Liveness::Log).then(|| Handover::new(dir));
+        Ok(Self { limit: Some(limit), handover, ..Self::new(config)? })
     }
 
     pub fn config(&self) -> &FaceAuthConfig {
@@ -122,7 +148,9 @@ impl FaceAuth {
         interval_ms: u64,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<bool>> {
-        self.scan(user, duration_ms, interval_ms, stop, None).map(|(matched, _)| matched)
+        let measure = Measure { on_match: &mut || {}, stop: &|| false };
+        self.scan(user, duration_ms, interval_ms, stop, Liveness::Off, measure)
+            .map(|(matched, _)| matched)
     }
 
     /// Like [`FaceAuth::authenticate_scan_until`], but with `liveness = "log"` it
@@ -139,8 +167,8 @@ impl FaceAuth {
         on_match: &mut dyn FnMut(),
         stop_measuring: &dyn Fn() -> bool,
     ) -> Result<(Option<bool>, Option<Measurement>)> {
-        let measure = (self.config.liveness() == Liveness::Log).then_some((on_match, stop_measuring));
-        self.scan(user, duration_ms, interval_ms, stop, measure)
+        let measure = Measure { on_match, stop: stop_measuring };
+        self.scan(user, duration_ms, interval_ms, stop, self.config.liveness(), measure)
     }
 
     fn scan(
@@ -149,7 +177,8 @@ impl FaceAuth {
         duration_ms: u64,
         interval_ms: u64,
         stop: &dyn Fn() -> bool,
-        measure: Option<(&mut dyn FnMut(), &dyn Fn() -> bool)>,
+        liveness: Liveness,
+        measure: Measure<'_>,
     ) -> Result<(Option<bool>, Option<Measurement>)> {
         let t0 = Instant::now();
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
@@ -157,53 +186,30 @@ impl FaceAuth {
 
         // Checks the limit again: another scan may have failed in the meantime.
         let attempt = Attempt::start(self.limit.as_ref(), limit::now)?;
-        let mut cam = self.config.open_camera()?;
+        let handover = self.handover.as_ref();
+        let mut cam = open_when_free(handover, &mut || self.config.open_camera())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "camera open");
 
         let (timeout, threshold) = (self.config.capture_timeout_ms(), self.config.threshold());
         let (encoder, detector) = (&mut self.encoder, &mut self.detector);
-        let start = Instant::now();
-        let movement = RefCell::new(Movement::default());
-        let pictures = Cell::new(0);
-        let mut judge = |frame: &IrFrame| {
-            let found = embed(encoder, detector, frame)?;
-            let mut movement = movement.borrow_mut();
-            let Some((embedding, landmarks)) = found else {
-                movement.interrupted();
+        let wanted = || handover.is_some_and(Handover::asked);
+        let mut on_match = || {
+            if let Some(handover) = handover {
+                handover.clear();
+            }
+            (measure.on_match)();
+        };
+        let measure = Measure { on_match: &mut on_match, stop: &|| (measure.stop)() || wanted() };
+        let mut capture = |stop: &dyn Fn() -> bool| cam.capture_illuminated_frame_until(timeout, stop);
+        let mut look = |frame: &IrFrame| {
+            let Some((embedding, landmarks)) = embed(encoder, detector, frame)? else {
                 return Ok(None);
             };
-            let matched = verify_embedding(&embedding, &store, threshold)?;
-            if matched {
-                movement.matched(&landmarks, start.elapsed());
-                pictures.set(pictures.get() + 1);
-            } else {
-                movement.interrupted();
-            }
-            Ok(Some(matched))
+            Ok(Some((verify_embedding(&embedding, &store, threshold)?, landmarks)))
         };
-        let mut capture = || cam.capture_illuminated_frame_until(timeout, stop);
-        let matched =
-            scan_pictures(attempt, duration_ms, interval_ms, stop, &mut capture, &mut judge)?;
-        let (Some(true), Some((on_match, stop_measuring))) = (matched, measure) else {
-            return Ok((matched, None));
-        };
-
-        on_match();
-        let matched_at = Instant::now();
-        // Not `stop`: whoever asked for the scan has the answer and leaves.
-        let stop = || stop_measuring() || movement.borrow().passed_after().is_some();
-        let mut capture = || cam.capture_illuminated_frame_until(timeout, &stop);
-        keep_measuring(measure_until(start, matched_at), &stop, &mut capture, &mut judge);
-
-        let movement = movement.borrow();
-        let measurement = Measurement {
-            matched_after: matched_at - start,
-            passed_after: movement.passed_after(),
-            moved: movement.moved(),
-            pictures: pictures.get(),
-            restarts: movement.restarts(),
-        };
-        Ok((matched, Some(measurement)))
+        scan_and_measure(
+            attempt, duration_ms, interval_ms, stop, liveness, measure, &mut capture, &mut look,
+        )
     }
 
     fn capture_embeddings(
@@ -362,22 +368,120 @@ fn measure_until(start: Instant, matched_at: Instant) -> Instant {
     (matched_at + MEASURE_AFTER_MATCH).min(start + MEASURE_LIMIT)
 }
 
-/// Show `judge` more pictures after the decision. Its answers and any error are
-/// dropped, because nobody may be let in or refused by what happens here.
+/// Open the camera, asking a measurement that may still be using it to stop.
+fn open_when_free<C>(
+    handover: Option<&Handover>,
+    open: &mut dyn FnMut() -> Result<C>,
+) -> Result<C> {
+    let busy = |result: &Result<C>| {
+        let error = result.as_ref().err();
+        matches!(error.and_then(|e| e.downcast_ref()), Some(FaceAuthError::CameraBusy))
+    };
+    let mut result = open();
+    let Some(handover) = handover else {
+        return result;
+    };
+    let deadline = Instant::now() + HANDOVER_PATIENCE;
+    while busy(&result) && Instant::now() < deadline {
+        handover.ask();
+        std::thread::sleep(HANDOVER_RETRY);
+        result = open();
+    }
+    handover.clear();
+    result
+}
+
+/// A picture, or an error once the given check says to stop.
+type Capture<'a> = &'a mut dyn FnMut(&dyn Fn() -> bool) -> Result<IrFrame>;
+/// Whether the face in a picture matches and where it is, or `None` without one.
+type Look<'a> = &'a mut dyn FnMut(&IrFrame) -> Result<Option<(bool, Landmarks)>>;
+
+/// Decide as [`scan_pictures`] does. Then, with [`Liveness::Log`] and after a
+/// match, let the user in and only after that go on measuring.
+#[allow(clippy::too_many_arguments)]
+fn scan_and_measure(
+    attempt: Attempt<'_>,
+    duration_ms: u64,
+    interval_ms: u64,
+    stop: &dyn Fn() -> bool,
+    liveness: Liveness,
+    measure: Measure<'_>,
+    capture: Capture<'_>,
+    look: Look<'_>,
+) -> Result<(Option<bool>, Option<Measurement>)> {
+    let start = Instant::now();
+    let movement = RefCell::new(Movement::default());
+    let pictures = Cell::new(0);
+    let mut judge = |frame: &IrFrame| {
+        let found = look(frame)?;
+        let mut movement = movement.borrow_mut();
+        match found {
+            Some((true, landmarks)) => {
+                movement.matched(&landmarks, start.elapsed());
+                pictures.set(pictures.get() + 1);
+            }
+            _ => movement.interrupted(),
+        }
+        Ok(found.map(|(matched, _)| matched))
+    };
+    let next = &mut || capture(stop);
+    let matched = scan_pictures(attempt, duration_ms, interval_ms, stop, next, &mut judge)?;
+    if matched != Some(true) || liveness != Liveness::Log {
+        return Ok((matched, None));
+    }
+
+    (measure.on_match)();
+    let matched_at = Instant::now();
+    let passed = || movement.borrow().passed_after().is_some();
+    // Not `stop`: whoever asked for the scan has the answer and leaves.
+    let stop = || (measure.stop)() || passed();
+    let mut ended = keep_measuring(measure_until(start, matched_at), &stop, capture, &mut judge);
+    if passed() {
+        ended = Ended::Passed;
+    }
+    let movement = movement.borrow();
+    let measurement = Measurement {
+        matched_after: matched_at - start,
+        passed_after: movement.passed_after(),
+        moved: movement.moved(),
+        pictures: pictures.get(),
+        restarts: movement.restarts(),
+        watched: start.elapsed(),
+        ended,
+    };
+    Ok((matched, Some(measurement)))
+}
+
+/// Show `judge` more pictures after the decision. Its answers are dropped, because
+/// nobody may be let in or refused by what happens here.
 fn keep_measuring(
     until: Instant,
     stop: &dyn Fn() -> bool,
-    capture: &mut dyn FnMut() -> Result<IrFrame>,
+    capture: Capture<'_>,
     judge: &mut dyn FnMut(&IrFrame) -> Result<Option<bool>>,
-) {
-    while !stop() && Instant::now() < until {
-        let judged = capture().and_then(|frame| match assess_frame(&frame) {
+) -> Ended {
+    let time_up = || Instant::now() >= until;
+    let mut errors = 0;
+    loop {
+        if time_up() {
+            return Ended::TimeUp;
+        }
+        if stop() {
+            return Ended::CutShort("stopped".to_string());
+        }
+        let judged = capture(&|| time_up() || stop()).and_then(|frame| match assess_frame(&frame) {
             FrameQuality::Ok => judge(&frame),
             _ => Ok(None),
         });
-        if let Err(e) = judged {
-            tracing::debug!("measuring ended: {e:#}");
-            return;
+        match judged {
+            Ok(_) => errors = 0,
+            Err(_) if time_up() || stop() => {}
+            Err(e) => {
+                errors += 1;
+                if errors == 3 {
+                    return Ended::CutShort(format!("{e:#}"));
+                }
+            }
         }
     }
 }
@@ -540,20 +644,162 @@ mod tests {
     fn measuring_ends_when_it_should() {
         let soon = || Instant::now() + Duration::from_millis(50);
         let far = Instant::now() + Duration::from_secs(60);
-        let seen = std::cell::Cell::new(0);
+        let seen = Cell::new(0);
         let count = &mut |_: &IrFrame| {
             seen.set(seen.get() + 1);
-            Ok(Some(true))
+            Ok(None)
         };
-        // At the time limit, when told to stop, and once enough was seen.
-        keep_measuring(soon(), &|| false, &mut picture, count);
+        let good = &mut |_: &dyn Fn() -> bool| picture();
+        assert_eq!(keep_measuring(soon(), &|| false, good, count), Ended::TimeUp);
         assert!(seen.get() > 0);
         seen.set(0);
-        keep_measuring(far, &|| seen.get() == 3, &mut picture, count);
+        assert_eq!(keep_measuring(far, &|| seen.get() == 3, good, count), Ended::CutShort("stopped".into()));
         assert_eq!(seen.get(), 3);
-        // A fault ends it, and is nobody's business.
-        keep_measuring(far, &|| false, &mut || anyhow::bail!("unplugged"), count);
-        keep_measuring(far, &|| false, &mut picture, &mut |_| anyhow::bail!("broken"));
+
+        // Like a scan, it gets over two failures in a row, but not over three.
+        let mut calls = 0;
+        let mut shaky = |_: &dyn Fn() -> bool| {
+            calls += 1;
+            if calls % 3 == 0 { picture() } else { anyhow::bail!("unplugged") }
+        };
+        assert_eq!(keep_measuring(soon(), &|| false, &mut shaky, count), Ended::TimeUp);
+        let dead = &mut |_: &dyn Fn() -> bool| anyhow::bail!("unplugged");
+        assert_eq!(keep_measuring(far, &|| false, dead, count), Ended::CutShort("unplugged".into()));
+        let broken = &mut |_: &IrFrame| anyhow::bail!("broken");
+        assert_eq!(keep_measuring(far, &|| false, good, broken), Ended::CutShort("broken".into()));
+    }
+
+    /// A camera that sends nothing must not hold up the next scan.
+    #[test]
+    fn a_silent_camera_does_not_prolong_measuring() {
+        let start = Instant::now();
+        let silent = &mut |stop: &dyn Fn() -> bool| {
+            while !stop() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::bail!("stopped")
+        };
+        let ended =
+            keep_measuring(start + Duration::from_millis(50), &|| false, silent, &mut |_| Ok(None));
+        assert_eq!(ended, Ended::TimeUp);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Runs a scan of a head that turns once `turning` is over, with a face that
+    /// matches unless `stranger` says otherwise for that picture.
+    fn scan_of_a_head(
+        liveness: Liveness,
+        stop: &dyn Fn() -> bool,
+        on_match: &mut dyn FnMut(),
+        stop_measuring: &dyn Fn() -> bool,
+        stranger: &dyn Fn(u32) -> bool,
+    ) -> (Option<bool>, Option<Measurement>, u32) {
+        let mut pictures = 0;
+        let measure = Measure { on_match, stop: stop_measuring };
+        let (matched, measured) = scan_and_measure(
+            Attempt::start(None, limit::now).unwrap(),
+            200,
+            0,
+            stop,
+            liveness,
+            measure,
+            &mut |_| picture(),
+            &mut |_| {
+                pictures += 1;
+                let mut face = align::TEMPLATE;
+                face[2][0] += pictures as f32 * 0.5;
+                Ok(Some((!stranger(pictures), face)))
+            },
+        )
+        .unwrap();
+        (matched, measured, pictures)
+    }
+
+    #[test]
+    fn off_ends_at_the_match() {
+        let mut told = false;
+        let (matched, measured, pictures) =
+            scan_of_a_head(Liveness::Off, &|| false, &mut || told = true, &|| false, &|_| false);
+        assert_eq!((matched, measured, pictures, told), (Some(true), None, 1, false));
+    }
+
+    #[test]
+    fn log_tells_at_the_match_and_then_measures() {
+        // Whoever asked has left as soon as the answer was there.
+        let told = Cell::new(0);
+        let (matched, measured, pictures) = scan_of_a_head(
+            Liveness::Log,
+            &|| told.get() > 0,
+            &mut || told.set(told.get() + 1),
+            &|| false,
+            &|n| n < 3,
+        );
+        assert_eq!((matched, told.get()), (Some(true), 1));
+        let measured = measured.unwrap();
+        assert!(measured.passed_after.is_some(), "{measured:?}");
+        assert_eq!(measured.ended, Ended::Passed);
+        assert!(measured.watched >= measured.matched_after);
+        assert_eq!(measured.pictures, pictures - 2);
+    }
+
+    #[test]
+    fn a_stranger_restarts_the_measurement() {
+        let left = Cell::new(400);
+        let stop = || {
+            left.set(left.get() - 1);
+            left.get() == 0
+        };
+        let (_, measured, _) =
+            scan_of_a_head(Liveness::Log, &|| false, &mut || {}, &stop, &|n| n % 6 == 0);
+        let measured = measured.unwrap();
+        assert_eq!(measured.passed_after, None, "{measured:?}");
+        assert!(measured.restarts > 5, "{measured:?}");
+    }
+
+    #[test]
+    fn a_scan_without_a_match_gets_no_more_time() {
+        let start = Instant::now();
+        let mut told = false;
+        let (matched, measured, _) =
+            scan_of_a_head(Liveness::Log, &|| false, &mut || told = true, &|| false, &|_| true);
+        assert_eq!((matched, measured, told), (Some(false), None, false));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_scan_gets_the_camera_from_a_measurement() {
+        let dir = std::env::temp_dir().join(format!("authface-handover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handover = Handover::new(&dir);
+        fn busy<C>() -> Result<C> {
+            Err(FaceAuthError::CameraBusy.into())
+        }
+        // As the measurement would do, but only on the third look.
+        let tries = Cell::new(0);
+        let camera = open_when_free(Some(&handover), &mut || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 { busy() } else { assert!(handover.asked()); Ok(7) }
+        });
+        assert_eq!(camera.unwrap(), 7);
+        assert!(!handover.asked());
+
+        // Another program does not give it up, and that has to be said soon.
+        let start = Instant::now();
+        assert!(open_when_free(Some(&handover), &mut busy::<()>).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!handover.asked());
+
+        // Other errors, and scans without measurements, are not held up.
+        for (handover, error) in [(Some(&handover), "gone"), (None, "busy")] {
+            let mut tries = 0;
+            let result: Result<()> = open_when_free(handover, &mut || {
+                tries += 1;
+                if error == "busy" { busy() } else { anyhow::bail!("gone") }
+            });
+            assert!(result.is_err());
+            assert_eq!(tries, 1, "{error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -582,6 +828,31 @@ mod tests {
             limit.failed(limit::now).unwrap();
         }
         assert!(matches!(error().downcast_ref(), Some(FaceAuthError::Paused { .. })), "{}", error());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a built-in infrared camera"]
+    fn a_real_camera_is_handed_over() {
+        let dir = std::env::temp_dir().join(format!("authface-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handover = Handover::new(&dir);
+        let config = FaceAuthConfig::default();
+        let mut cam = config.open_camera().unwrap();
+        cam.capture_illuminated_frame(3000).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut capture = |stop: &dyn Fn() -> bool| cam.capture_illuminated_frame_until(3000, stop);
+                let until = Instant::now() + Duration::from_secs(5);
+                keep_measuring(until, &|| handover.asked(), &mut capture, &mut |_| Ok(None));
+                drop(cam);
+            });
+            let start = Instant::now();
+            let mut second = open_when_free(Some(&handover), &mut || config.open_camera()).unwrap();
+            println!("handed over after {:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_secs(1));
+            second.capture_illuminated_frame(3000).unwrap();
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -617,6 +888,7 @@ mod tests {
             encoder: FaceEncoder::new(&format!("{dir}/w600k_mbf.onnx")).unwrap(),
             detector: FaceDetector::new(&format!("{dir}/det_500m.onnx"), 0.5).unwrap(),
             limit: None,
+            handover: None,
         };
         let dark = portrait_in_a_room(&dir, |_, _| 10);
         let bright = portrait_in_a_room(&dir, |x, y| if (x / 40 + y / 40) % 2 == 0 { 230 } else { 90 });

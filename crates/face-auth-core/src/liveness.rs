@@ -23,8 +23,10 @@ const MAX_STEP: f32 = 0.15;
 
 /// How far the nose of one face has moved while it was watched.
 ///
-/// Only an unbroken run of pictures counts. Otherwise two photos taken from
-/// different sides, or somebody else's moving head, would look like depth.
+/// Only an unbroken run of pictures counts, so that somebody else's moving head
+/// does not. Swapping two photos taken from very different sides does not count
+/// either, but photos with smaller steps between them can still pass. That has to
+/// be solved before anybody is refused or let in by this.
 #[derive(Debug, Default)]
 pub struct Movement {
     run: Vec<Sample>,
@@ -274,6 +276,17 @@ mod tests {
             }
             assert_eq!(movement.passed_after(), None, "{each}: {movement:?}");
         }
+    }
+
+    /// Not wanted, but true, see [`Movement`].
+    #[test]
+    fn swapping_similar_photos_can_pass() {
+        let sides = [-18.0, 0.0, 18.0, 0.0].map(|yaw| seen(&solid(), yaw, 0.0, 500.0));
+        let mut movement = Movement::default();
+        for i in 0..60 {
+            movement.matched(&sides[i % 4], PICTURE * i as u32);
+        }
+        assert!(movement.passed_after().is_some());
     }
 
     /// Shows a head turned to one side, then `between`, then to the other.

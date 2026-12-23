@@ -59,7 +59,8 @@ means password only.
    Unlocks end at the first match, too soon to measure. So at the lock screen the
    camera stays on for up to 5 seconds after the unlock, 8 in all.
 2. After about 20 unlocks, set the pass mark. It must be at least twice what any
-   simulated flat photo reaches, tilted up to 45 degrees. That is 0.18.
+   simulated flat photo reaches, 30 cm away or further and tilted up to 45 degrees.
+   That is 0.18. Measuring ends at the mark, so a higher one needs new measurements.
 3. Switch to `"on"` only if at least 18 of the 20 would have passed within 8 seconds,
    and the user agrees. If not, stop and reconsider: no lower pass mark to make it fit.
 4. Try a real infrared print when there is one. Until then the README says that the
@@ -74,6 +75,8 @@ means password only.
 ## Non-goals
 
 - 3D masks, and replacing the camera inside the laptop.
+- Several photos from slightly different sides, shown in turn. They can still pass in
+  the log-only stage. **This must be solved, or accepted by the user, before `"on"`.**
 - A photo that is bent and tilted. By calculation, bent as if round a cylinder of
   8 cm radius and tilted up to 45 degrees each way, it reaches 0.28, as much as a real
   head turned by 15 degrees. A mark that stops it would stop the user too.
