@@ -10,6 +10,8 @@ pub mod storage;
 pub mod user;
 pub mod verify;
 
+use crate::align::align_face;
+use crate::capture::IrFrame;
 pub use crate::capture::Camera;
 pub use crate::config::FaceAuthConfig;
 use crate::detector::{assess_frame, FaceDetector, FrameQuality};
@@ -53,6 +55,19 @@ impl FaceAuth {
         &self.config
     }
 
+    /// The embedding of the largest face in `frame`, or `None` without a face.
+    ///
+    /// Enrolment and authentication both use this, so that they always compare
+    /// the same thing: the straightened face, and nothing of the room.
+    fn embed(&mut self, frame: &IrFrame) -> Result<Option<Vec<f32>>> {
+        let Some(face) = self.detector.find_face(frame)? else {
+            return Ok(None);
+        };
+        let crop = align_face(frame, &face.landmarks)?;
+        let input = crate::preprocess::preprocess_ir_frame(&crop)?;
+        Ok(Some(self.encoder.encode(input.view())?))
+    }
+
     /// Single-shot verification. Used by the settings GUI's test button; the
     /// PAM path uses [`FaceAuth::authenticate_scan`].
     pub fn authenticate_once(&mut self, user: &str) -> Result<bool> {
@@ -73,15 +88,9 @@ impl FaceAuth {
             return Err(FaceAuthError::NoFaceDetected.into());
         }
 
-        let mut frame = frame;
-        crate::preprocess::histogram_equalize(&mut frame);
-
-        if self.detector.find_face(&frame)?.is_none() {
+        let Some(embedding) = self.embed(&frame)? else {
             return Err(FaceAuthError::NoFaceDetected.into());
-        }
-
-        let input = crate::preprocess::preprocess_ir_frame(&frame)?;
-        let embedding = self.encoder.encode(input.view())?;
+        };
         tracing::debug!(elapsed = ?t0.elapsed(), "authenticate_once complete");
 
         verify_embedding(&embedding, &store, self.config.threshold())
@@ -176,16 +185,10 @@ impl FaceAuth {
                 continue;
             }
 
-            let mut frame = frame;
-            crate::preprocess::histogram_equalize(&mut frame);
-
-            if self.detector.find_face(&frame)?.is_none() {
+            let Some(embedding) = self.embed(&frame)? else {
                 nap(deadline);
                 continue;
-            }
-
-            let input = crate::preprocess::preprocess_ir_frame(&frame)?;
-            let embedding = self.encoder.encode(input.view())?;
+            };
 
             if verify_embedding(&embedding, &store, self.config.threshold())? {
                 tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
@@ -224,17 +227,11 @@ impl FaceAuth {
                 continue;
             }
 
-            let mut frame = frame;
-            crate::preprocess::histogram_equalize(&mut frame);
-
-            if self.detector.find_face(&frame)?.is_none() {
+            let Some(embedding) = self.embed(&frame)? else {
                 progress(EnrollProgress::NoFace);
                 std::thread::sleep(Duration::from_millis(interval_ms));
                 continue;
-            }
-
-            let input = crate::preprocess::preprocess_ir_frame(&frame)?;
-            let embedding = self.encoder.encode(input.view())?;
+            };
             store.add_embedding(embedding);
             captured += 1;
             progress(EnrollProgress::Captured { captured, wanted: frames });

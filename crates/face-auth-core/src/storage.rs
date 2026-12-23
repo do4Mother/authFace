@@ -6,7 +6,10 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const EMBEDDING_VERSION: u32 = 1;
+/// Version 1 held embeddings of the whole picture, room included. They cannot
+/// be compared with those of a cropped face.
+const EMBEDDING_VERSION: u32 = 2;
+const WHOLE_PICTURE_VERSION: u32 = 1;
 const EMBEDDING_DIM: u32 = 512;
 
 /// Upper bound on stored embeddings per user.
@@ -44,6 +47,9 @@ impl EmbeddingStore {
         let mut reader = BufReader::new(file);
 
         let version = reader.read_u32::<LittleEndian>()?;
+        if version == WHOLE_PICTURE_VERSION {
+            return Err(FaceAuthError::OutdatedEmbeddings { user: user.to_string() }.into());
+        }
         if version != EMBEDDING_VERSION {
             return Err(FaceAuthError::InvalidEmbeddingFormat.into());
         }
@@ -205,6 +211,55 @@ mod tests {
         assert!(store.save("../escaped", &dir).is_err());
         assert!(store.save("../../etc/shadow", &dir).is_err());
         assert!(EmbeddingStore::load("../escaped", &dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A complete, valid file apart from its version number.
+    fn write_with_version(dir: &Path, version: u32) {
+        fs::create_dir_all(dir.join("alice")).unwrap();
+        let mut buf = Vec::new();
+        for v in [version, 1, EMBEDDING_DIM] {
+            buf.write_u32::<LittleEndian>(v).unwrap();
+        }
+        for v in sample(0.1) {
+            buf.write_f32::<LittleEndian>(v).unwrap();
+        }
+        fs::write(dir.join("alice/embeddings.bin"), &buf).unwrap();
+    }
+
+    #[test]
+    fn version_1_is_outdated() {
+        let dir = tmpdir("outdated");
+        write_with_version(&dir, 1);
+        let error = EmbeddingStore::load("alice", &dir).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FaceAuthError>(),
+            Some(FaceAuthError::OutdatedEmbeddings { .. })
+        ));
+        assert!(error.to_string().contains("sudo face-enroll --user alice"), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_version_is_invalid() {
+        let dir = tmpdir("unknown-version");
+        write_with_version(&dir, 3);
+        let error = EmbeddingStore::load("alice", &dir).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FaceAuthError>(),
+            Some(FaceAuthError::InvalidEmbeddingFormat)
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn enrolling_replaces_an_outdated_file() {
+        let dir = tmpdir("replace-outdated");
+        write_with_version(&dir, 1);
+        let mut store = EmbeddingStore::default();
+        store.add_embedding(sample(0.2));
+        store.save("alice", &dir).unwrap();
+        assert_eq!(EmbeddingStore::load("alice", &dir).unwrap().embeddings, [sample(0.2)]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

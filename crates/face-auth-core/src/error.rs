@@ -26,6 +26,11 @@ pub enum FaceAuthError {
     #[error("Invalid embedding format")]
     InvalidEmbeddingFormat,
 
+    #[error(
+        "saved face is from an older version; enrol again with: sudo face-enroll --user {user}"
+    )]
+    OutdatedEmbeddings { user: String },
+
     #[error("No face detected in frame")]
     NoFaceDetected,
 }

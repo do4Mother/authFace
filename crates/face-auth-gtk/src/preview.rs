@@ -106,7 +106,7 @@ fn capture_loop(
     detector_model: String,
     detector_threshold: f32,
 ) {
-    let mut detector = match FaceDetector::new(&detector_model, detector_threshold) {
+    let detector = match FaceDetector::new(&detector_model, detector_threshold) {
         Ok(d) => d,
         Err(e) => {
             let _ = tx.try_send(PreviewEvent::Unavailable(format!(
@@ -164,15 +164,16 @@ fn capture_loop(
             continue;
         }
 
-        let mut frame = frame;
-        histogram_equalize(&mut frame);
-
         if last_detect.elapsed() >= DETECT_INTERVAL {
             // Detection alone answers "is there a face". The old code also ran
             // the full 512-d encoder here and threw the embedding away.
-            face_detected = detector.detect(&frame).unwrap_or(false);
+            face_detected = matches!(detector.find_face(&frame), Ok(Some(_)));
             last_detect = Instant::now();
         }
+
+        // For display only. Detection and matching use the frame as captured.
+        let mut frame = frame;
+        histogram_equalize(&mut frame);
 
         send(&tx, &frame, face_detected);
     }
