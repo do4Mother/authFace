@@ -24,8 +24,8 @@ with a security pass over the whole tree.
 
 - **Only a built-in camera is used.** Any USB device with "IR" in its name that sent
   grey pictures was accepted, so a fake one could have played back pictures of the
-  user, as in CVE-2021-34466 for Windows Hello. The firmware must now mark the
-  camera's USB port as built in. `allow_external_camera = true` in
+  user, as in CVE-2021-34466 for Windows Hello. The firmware must now mark every
+  USB port on the way to the camera as built in. `allow_external_camera = true` in
   `/etc/face-auth.toml` lifts this, for external cameras and for computers whose
   firmware does not describe its ports.
 

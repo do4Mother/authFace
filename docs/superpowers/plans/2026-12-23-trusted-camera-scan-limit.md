@@ -46,14 +46,15 @@
 - Produces: `FaceAuthError::ExternalCamera { device: String }`: `<device> is not a built-in camera; to use it anyway, set allow_external_camera = true in /etc/face-auth.toml`.
 - `FaceAuthError::NoCamera` becomes `no built-in infrared camera found; to use an external one, set allow_external_camera = true in /etc/face-auth.toml`.
 
-**The rule:** walk up from the device to the USB device directly below a root hub (its parent directory is named `usb` and digits). Built in means that this device's `port/connect_type` is `hardwired`. No such USB device, no such file, or any other value: not built in.
+**The rule:** walk up from the device to the USB device directly below a root hub (its parent directory is named `usb` and digits). Built in means that the `port/connect_type` of this device **and of every USB device between it and the camera** is `hardwired`. No such USB device, no such file, or any other value: not built in.
 
 - [ ] **Step 1: Write the failing tests** in `trust.rs`, on a directory tree in a temporary folder.
 
 | Test | Device path below the tree; `connect_type` | Built in |
 |---|---|---|
 | `hardwired_port` | `pci0/usb1/1-1/1-1:1.2`; `hardwired` | yes |
-| `behind_an_internal_hub` | `pci0/usb1/1-2/1-2.3/1-2.3:1.0`; `1-2` hardwired | yes |
+| `behind_an_internal_hub` | `pci0/usb1/1-2/1-2.3/1-2.3:1.0`; both hardwired | yes |
+| `socket_on_an_internal_hub` | the same; `1-2` hardwired, `1-2.3` anything else | no |
 | `pluggable_port` | `hotplug` | no |
 | `external_hub_cannot_vouch` | `usb3/3-1/3-1.2/3-1.2:1.0`; `3-1` hotplug, `3-1.2` hardwired and `removable` = `fixed` | no |
 | `unknown_or_missing` | `unknown`, `not used`, empty, no file | no |

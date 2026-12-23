@@ -9,16 +9,30 @@ use std::path::Path;
 /// Whether the video device at `device`, its canonical directory in sysfs, is
 /// part of this computer.
 ///
-/// Judged by the port on the computer itself. Everything behind it could be a
-/// hub that somebody plugged in, whose description of its own ports proves
-/// nothing. Anything the firmware does not vouch for is not built in.
+/// Every port from the computer to the camera must be marked as built in. One is
+/// not enough: an internal hub can have a socket on the outside, and a hub that
+/// somebody plugged in can say anything about its own ports. A port that the
+/// firmware says nothing about does not count as built in.
 pub fn is_built_in(device: &Path) -> bool {
-    device
+    let Some(root_hub) = device.ancestors().filter(|dir| is_root_hub(dir)).last() else {
+        return false;
+    };
+    let mut ports = device
         .ancestors()
-        .filter(|dir| dir.parent().is_some_and(is_root_hub))
-        .last()
-        .and_then(|dir| std::fs::read_to_string(dir.join("port/connect_type")).ok())
-        .is_some_and(|connect_type| connect_type.trim() == "hardwired")
+        .take_while(|dir| *dir != root_hub)
+        .filter(|dir| !is_interface(dir))
+        .peekable();
+    ports.peek().is_some() && ports.all(is_hardwired)
+}
+
+fn is_hardwired(usb_device: &Path) -> bool {
+    std::fs::read_to_string(usb_device.join("port/connect_type"))
+        .is_ok_and(|connect_type| connect_type.trim() == "hardwired")
+}
+
+/// One function of a USB device, such as `1-1:1.2`. It has no port of its own.
+fn is_interface(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name.to_string_lossy().contains(':'))
 }
 
 /// The kernel calls them `usb1`, `usb2` and so on.
@@ -74,7 +88,29 @@ mod tests {
     fn behind_an_internal_hub() {
         let tree = Tree::new("internal-hub");
         tree.port("pci0/usb1/1-2", "hardwired");
+        tree.port("pci0/usb1/1-2/1-2.3", "hardwired");
         assert!(is_built_in(&tree.device("pci0/usb1/1-2/1-2.3/1-2.3:1.0")));
+    }
+
+    /// An internal hub can also lead to a socket on the outside.
+    #[test]
+    fn socket_on_an_internal_hub() {
+        for connect_type in ["hotplug", "unknown", "not used", ""] {
+            let tree = Tree::new("internal-hub-socket");
+            tree.port("pci0/usb1/1-2", "hardwired");
+            tree.port("pci0/usb1/1-2/1-2.3", connect_type);
+            let camera = tree.device("pci0/usb1/1-2/1-2.3/1-2.3:1.0");
+            assert!(!is_built_in(&camera), "{connect_type:?}");
+        }
+        let tree = Tree::new("internal-hub-silent");
+        tree.port("pci0/usb1/1-2", "hardwired");
+        assert!(!is_built_in(&tree.device("pci0/usb1/1-2/1-2.3/1-2.3:1.0")));
+    }
+
+    #[test]
+    fn root_hub_itself() {
+        let tree = Tree::new("root-hub");
+        assert!(!is_built_in(&tree.device("pci0/usb1/1-0:1.0")));
     }
 
     #[test]

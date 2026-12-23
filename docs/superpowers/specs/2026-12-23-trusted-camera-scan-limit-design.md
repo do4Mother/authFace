@@ -58,6 +58,8 @@ Recognising a built-in camera:
 
 - **By its USB port (chosen).** The kernel reports what the firmware says about each
   port of the computer: `hardwired` or `hotplug`. What is plugged in cannot change it.
+  Every port on the way to the camera must be `hardwired`, because an internal hub
+  can also lead to a socket on the outside.
 - **By name, maker or serial number.** A fake camera can copy all of these.
 - **By the camera's own `removable` flag.** For a camera behind a USB hub it comes
   from the hub, which can lie.
