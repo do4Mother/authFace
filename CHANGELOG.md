@@ -27,13 +27,16 @@ with a security pass over the whole tree.
   user, as in CVE-2021-34466 for Windows Hello. The firmware must now mark every
   USB port on the way to the camera as built in. `allow_external_camera = true` in
   `/etc/face-auth.toml` lifts this, for external cameras and for computers whose
-  firmware does not describe its ports.
+  firmware does not describe its ports. On the reference laptop the built-in camera
+  is accepted; no external camera was tried.
 
 - **Face unlock pauses after 5 failed scans in a row.** A face that did not match
   could try again without limit. Now only the password works until 10 minutes after
   the last failure. One count per account covers the lock screen, login managers and
   `sudo`. A scan counts from its first picture of a wrong face, so cancelling it
-  does not help. If the count cannot be read or written, faces are refused.
+  does not help. If a failure cannot be counted, faces are refused.
+  The pause has been tested automatically, but not yet with another person at the
+  lock screen.
 
 Three issues combined into a local privilege escalation on a deployed system.
 
