@@ -12,11 +12,14 @@ fn main() {
         println!("{path:<14} name={name:?}");
         println!("  {:<22} {}", "name looks like IR:", ir_name);
         match opens {
-            Ok(_) => println!("  {:<22} yes (GREY capture)", "opens as IR device:"),
+            Ok(cam) => {
+                println!("  {:<22} yes (GREY capture)", "opens as IR device:");
+                println!("  {:<22} {}", "built in:", if cam.is_built_in() { "yes" } else { "no" });
+            }
             Err(e) => println!("  {:<22} no — {e}", "opens as IR device:"),
         }
         println!();
     }
-    println!("enumerate_ir_cameras() -> {:?}", face_auth_core::capture::enumerate_ir_cameras());
-    println!("detect_ir_camera()     -> {:?}", face_auth_core::capture::detect_ir_camera());
+    println!("built-in only: {:?}", face_auth_core::capture::enumerate_ir_cameras(false));
+    println!("all:           {:?}", face_auth_core::capture::enumerate_ir_cameras(true));
 }

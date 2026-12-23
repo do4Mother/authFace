@@ -103,7 +103,7 @@ impl Drop for Illuminator {
 }
 
 /// The sysfs directory of the USB interface behind an open video device.
-fn sysfs_interface(fd: RawFd) -> Option<PathBuf> {
+pub(crate) fn sysfs_interface(fd: RawFd) -> Option<PathBuf> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
         return None;

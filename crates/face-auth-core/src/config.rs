@@ -1,3 +1,5 @@
+use crate::capture::Camera;
+use crate::error::FaceAuthError;
 use crate::user;
 use anyhow::{bail, Context, Result};
 use config::{Config, Environment, File};
@@ -23,6 +25,8 @@ const MAX_USER_CONFIG_SIZE: usize = 64 * 1024;
 #[derive(Debug, Deserialize, Clone)]
 pub struct FaceAuthConfig {
     pub device: Option<String>,
+    /// Also accept cameras that somebody could have plugged in.
+    pub allow_external_camera: Option<bool>,
     pub threshold: Option<f32>,
     pub model_path: Option<String>,
     pub embeddings_dir: Option<String>,
@@ -37,6 +41,7 @@ impl Default for FaceAuthConfig {
     fn default() -> Self {
         Self {
             device: None,
+            allow_external_camera: None,
             threshold: Some(0.6),
             model_path: None,
             embeddings_dir: None,
@@ -175,15 +180,16 @@ impl FaceAuthConfig {
         // capture device here. Taken unchecked it would let an unprivileged
         // setting aim authentication at any video source at all.
         if let Some(dev) = overlay.device.as_deref() {
-            if crate::capture::is_ir_capture_device(dev) {
+            if crate::capture::is_ir_capture_device(dev, self.allow_external_camera()) {
                 self.device = Some(dev.to_string());
             } else {
-                tracing::warn!(device = dev, "ignoring user camera: not an IR capture device");
+                tracing::warn!(device = dev, "ignoring user camera: not a built-in IR capture device");
             }
         }
 
-        // model_path, detector_model_path and embeddings_dir stay system
-        // policy: each decides what gets compared against what.
+        // model_path, detector_model_path, embeddings_dir and
+        // allow_external_camera stay system policy: each decides what gets
+        // compared against what.
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -206,11 +212,32 @@ impl FaceAuthConfig {
         Ok(())
     }
 
-    pub fn device(&self) -> String {
+    fn find_device(&self) -> Option<String> {
         self.device
             .clone()
-            .or_else(crate::capture::detect_ir_camera)
-            .unwrap_or_else(|| "/dev/video0".to_string())
+            .or_else(|| crate::capture::detect_ir_camera(self.allow_external_camera()))
+    }
+
+    /// The camera to use, for display.
+    pub fn device(&self) -> String {
+        self.find_device().unwrap_or_else(|| "none found".to_string())
+    }
+
+    pub fn allow_external_camera(&self) -> bool {
+        self.allow_external_camera.unwrap_or(false)
+    }
+
+    /// Open the camera that faces are judged by.
+    ///
+    /// A device named in the configuration is checked as well: device numbers
+    /// change, and a plugged-in camera can end up with that of the built-in one.
+    pub fn open_camera(&self) -> Result<Camera> {
+        let device = self.find_device().ok_or(FaceAuthError::NoCamera)?;
+        let camera = Camera::open(&device)?;
+        if !self.allow_external_camera() && !camera.is_built_in() {
+            return Err(FaceAuthError::ExternalCamera { device }.into());
+        }
+        Ok(camera)
     }
 
     pub fn threshold(&self) -> f32 {
@@ -316,6 +343,26 @@ mod tests {
             model_path: Some("/usr/local/share/face-auth/w600k_mbf.onnx".to_string()),
             ..FaceAuthConfig::default()
         }
+    }
+
+    #[test]
+    fn external_cameras_are_off_by_default() {
+        assert!(!FaceAuthConfig::default().allow_external_camera());
+        let config: FaceAuthConfig = toml::from_str("threshold = 0.7").unwrap();
+        assert!(!config.allow_external_camera());
+        let config: FaceAuthConfig = toml::from_str("allow_external_camera = true").unwrap();
+        assert!(config.allow_external_camera());
+    }
+
+    #[test]
+    fn user_overlay_cannot_allow_external_cameras() {
+        let mut cfg = FaceAuthConfig::default();
+        let overlay = FaceAuthConfig {
+            allow_external_camera: Some(true),
+            ..FaceAuthConfig::default()
+        };
+        cfg.apply_user_overlay(&overlay);
+        assert!(!cfg.allow_external_camera());
     }
 
     #[test]

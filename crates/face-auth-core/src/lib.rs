@@ -7,6 +7,7 @@ mod illuminator;
 pub mod inference;
 pub mod preprocess;
 pub mod storage;
+pub mod trust;
 pub mod user;
 pub mod verify;
 
@@ -68,34 +69,6 @@ impl FaceAuth {
         Ok(Some(self.encoder.encode(input.view())?))
     }
 
-    /// Single-shot verification. Used by the settings GUI's test button; the
-    /// PAM path uses [`FaceAuth::authenticate_scan`].
-    pub fn authenticate_once(&mut self, user: &str) -> Result<bool> {
-        let t0 = Instant::now();
-        let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
-        tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
-
-        let t1 = Instant::now();
-        let frame = crate::capture::capture_ir_frame(
-            &self.config.device(),
-            self.config.capture_timeout_ms(),
-        )?;
-        tracing::debug!(elapsed = ?t1.elapsed(), "frame captured");
-
-        let quality = assess_frame(&frame);
-        if quality != FrameQuality::Ok {
-            tracing::debug!(%quality, "frame rejected before inference");
-            return Err(FaceAuthError::NoFaceDetected.into());
-        }
-
-        let Some(embedding) = self.embed(&frame)? else {
-            return Err(FaceAuthError::NoFaceDetected.into());
-        };
-        tracing::debug!(elapsed = ?t0.elapsed(), "authenticate_once complete");
-
-        verify_embedding(&embedding, &store, self.config.threshold())
-    }
-
     /// Keep capturing until a frame matches or the scan window closes.
     pub fn authenticate_scan(
         &mut self,
@@ -120,7 +93,7 @@ impl FaceAuth {
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
 
-        let mut cam = Camera::open(&self.config.device())?;
+        let mut cam = self.config.open_camera()?;
         tracing::debug!(elapsed = ?t0.elapsed(), "camera open");
 
         let deadline = Instant::now() + Duration::from_millis(duration_ms);
@@ -272,7 +245,7 @@ impl FaceAuth {
         progress: ProgressFn<'_>,
     ) -> Result<usize> {
         let mut store = EmbeddingStore::default();
-        let mut cam = Camera::open(&self.config.device())?;
+        let mut cam = self.config.open_camera()?;
         self.capture_embeddings(&mut cam, &mut store, frames, interval_ms, progress)?;
 
         let saved = store.embeddings.len();
@@ -301,7 +274,7 @@ impl FaceAuth {
         };
 
         let existing = store.embeddings.len();
-        let mut cam = Camera::open(&self.config.device())?;
+        let mut cam = self.config.open_camera()?;
         self.capture_embeddings(&mut cam, &mut store, frames, interval_ms, progress)?;
 
         let total = store.embeddings.len();

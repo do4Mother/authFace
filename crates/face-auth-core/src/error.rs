@@ -14,8 +14,17 @@ pub enum FaceAuthError {
     #[error("Verification failed: {0}")]
     VerificationFailed(String),
 
-    #[error("No IR camera found")]
+    #[error(
+        "no built-in infrared camera found; to use an external one, set \
+         allow_external_camera = true in /etc/face-auth.toml"
+    )]
     NoCamera,
+
+    #[error(
+        "{device} is not a built-in camera; to use it anyway, set \
+         allow_external_camera = true in /etc/face-auth.toml"
+    )]
+    ExternalCamera { device: String },
 
     #[error("Camera busy")]
     CameraBusy,

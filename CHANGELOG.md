@@ -22,6 +22,13 @@ with a security pass over the whole tree.
   been checked against more people. This is not a liveness check.
   **Everyone must enrol again**; saved faces of earlier versions are refused.
 
+- **Only a built-in camera is used.** Any USB device with "IR" in its name that sent
+  grey pictures was accepted, so a fake one could have played back pictures of the
+  user, as in CVE-2021-34466 for Windows Hello. The firmware must now mark the
+  camera's USB port as built in. `allow_external_camera = true` in
+  `/etc/face-auth.toml` lifts this, for external cameras and for computers whose
+  firmware does not describe its ports.
+
 Three issues combined into a local privilege escalation on a deployed system.
 
 - **Face templates are no longer writable by unprivileged users.**

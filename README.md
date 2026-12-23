@@ -318,9 +318,9 @@ narrowing overlay:
 | Key | At the login prompt |
 |-----|--------------------|
 | `threshold`, `detector_threshold` | Honoured only if **>= the system value**. A lower number is ignored. |
-| `device` | Honoured only if the path is a real IR capture device on this machine (IR-looking sysfs name, opens as GREY). |
+| `device` | Honoured only if the path is a real, built-in IR capture device on this machine (IR-looking sysfs name, opens as GREY). |
 | `scan_duration_ms`, `scan_interval_ms`, `capture_timeout_ms` | Honoured within built-in bounds. Login managers and the KDE lock screen need `scan_duration_ms` of 10000 or less, and the lock screen at least 2000. |
-| `model_path`, `detector_model_path`, `embeddings_dir` | **Ignored** — system policy only. |
+| `model_path`, `detector_model_path`, `embeddings_dir`, `allow_external_camera` | **Ignored** — system policy only. |
 
 This is what stops code running as you — which does not know your password —
 from writing a permissive `~/.config/face-auth.toml` and turning your next
@@ -831,6 +831,20 @@ A dark frame is worse than useless: histogram equalisation stretches its narrow
 range across the full scale and turns sensor noise into a high-contrast grey
 field, which is what a flickering preview is showing you.
 
+### "is not a built-in camera" or "no built-in infrared camera found"
+
+authFace uses only a camera on a USB port that the computer's firmware marks as
+built in. Otherwise somebody could plug in a device that sends saved pictures of
+you. If you use an external Windows Hello camera, or your firmware does not
+describe its ports, allow it as root in `/etc/face-auth.toml`:
+
+```toml
+allow_external_camera = true
+```
+
+With this setting, anyone who can plug something in can try a fake camera.
+`detect-camera`, below, shows what the firmware says.
+
 ### Which camera will it use?
 
 ```bash
@@ -890,6 +904,9 @@ A user config may only make matching *stricter*. To loosen it, lower
   A high-quality IR-visible print or a 3D mask may bypass verification. This is
   the main residual risk and it is inherent to the approach — treat face unlock
   as a convenience over a password you still have, not as a stronger factor.
+- **The camera check trusts the firmware and the case.** A camera is accepted if the
+  firmware says that its USB port is built in. Replacing the camera inside the
+  laptop is not noticed.
 - **No rate limiting or lockout for face scans.** Every prompt allows a fresh
   scan window, and a face that does not match is not counted as a failed
   attempt. PAM's own `pam_faildelay`/`pam_tally2` are not wired up. For login

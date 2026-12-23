@@ -3,7 +3,6 @@
 //! Times model loading (paid once per PAM invocation, since `face-auth` is a
 //! fresh process every unlock) and then each stage of the per-attempt loop.
 use face_auth_core::align::align_face;
-use face_auth_core::capture::Camera;
 use face_auth_core::detector::{assess_frame, FaceDetector, FrameQuality};
 use face_auth_core::inference::FaceEncoder;
 use face_auth_core::preprocess::preprocess_ir_frame;
@@ -29,7 +28,7 @@ fn main() -> anyhow::Result<()> {
     let detector_load = t.elapsed();
 
     let t = Instant::now();
-    let mut cam = Camera::open(&device)?;
+    let mut cam = config.open_camera()?;
     let camera_open = t.elapsed();
 
     println!("one-off startup cost (paid on every unlock):");

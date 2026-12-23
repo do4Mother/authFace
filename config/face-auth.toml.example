@@ -12,7 +12,7 @@
 #                                   device present on this machine
 #   scan_duration_ms, scan_interval_ms, capture_timeout_ms
 #                                   honoured within built-in bounds
-#   model_path, detector_model_path, embeddings_dir
+#   model_path, detector_model_path, embeddings_dir, allow_external_camera
 #                                   ignored — system policy only
 #
 # FACE_AUTH_* environment variables affect face-enroll and the settings GUI.
@@ -27,6 +27,13 @@
 # most common setup mistake. Run `cargo run --example detect-camera` to see
 # what your hardware exposes.
 # device = "/dev/video2"
+
+# Also accept a camera that somebody could have plugged in (default false).
+#
+# Only a camera on a USB port that the computer's firmware calls built in is used,
+# because a fake one could send saved pictures of you. Set this to true for an
+# external Windows Hello camera, or if the firmware does not describe the ports.
+# allow_external_camera = true
 
 # Cosine similarity threshold (0.3 - 1.0, HIGHER = stricter match).
 # This is the floor: a user cannot go below it, only above.

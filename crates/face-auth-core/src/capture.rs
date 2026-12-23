@@ -3,7 +3,8 @@ use nix::sys::stat::Mode;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use libc::{c_void, mmap, munmap, pollfd, PROT_READ, MAP_SHARED, MAP_FAILED, POLLIN};
 use anyhow::Result;
-use crate::illuminator::Illuminator;
+use crate::illuminator::{sysfs_interface, Illuminator};
+use crate::trust;
 use std::time::{Duration, Instant};
 
 // Correct ioctl numbers from kernel headers (x86_64)
@@ -229,6 +230,12 @@ impl Camera {
         Ok(Self { fd, buffers, width, height, stream_on: false, illuminator: None })
     }
 
+    /// Whether this camera is part of the computer. Judged by the device that is
+    /// open, since its path may lead to another one by now.
+    pub fn is_built_in(&self) -> bool {
+        sysfs_interface(self.fd.as_raw_fd()).is_some_and(|device| trust::is_built_in(&device))
+    }
+
     pub fn capture_frame(&mut self, timeout_ms: i32) -> Result<IrFrame> {
         self.capture_frame_until(timeout_ms, &|| false)
     }
@@ -404,13 +411,6 @@ impl Drop for Camera {
     }
 }
 
-pub fn capture_ir_frame(device_path: &str, timeout_ms: i32) -> Result<IrFrame> {
-    let mut cam = Camera::open(device_path)?;
-    let frame = cam.capture_illuminated_frame(timeout_ms)?;
-    cam.stop_stream();
-    Ok(frame)
-}
-
 fn ioctl(fd: i32, request: u64, arg: *mut c_void) -> Result<i32> {
     let ret = unsafe { libc::ioctl(fd, request as libc::Ioctl, arg) };
     if ret < 0 {
@@ -455,8 +455,9 @@ pub fn name_suggests_ir(name: &str) -> bool {
 /// UVC cameras commonly expose several `/dev/videoN` nodes under one name —
 /// typically a capture node followed by a metadata node that accepts no
 /// frames. Each candidate is opened to confirm it really is a GREY capture
-/// device before being offered.
-pub fn enumerate_ir_cameras() -> Vec<(String, String)> {
+/// device before being offered, and to skip cameras that are not built in unless
+/// `allow_external` is set.
+pub fn enumerate_ir_cameras(allow_external: bool) -> Vec<(String, String)> {
     let base = std::path::Path::new("/sys/class/video4linux");
     let mut candidates: Vec<(String, String)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(base) {
@@ -485,12 +486,17 @@ pub fn enumerate_ir_cameras() -> Vec<(String, String)> {
     });
     candidates
         .into_iter()
-        .filter(|(path, _)| Camera::open(path).is_ok())
+        .filter(|(path, _)| opens_as_trusted(path, allow_external))
         .collect()
 }
 
-pub fn detect_ir_camera() -> Option<String> {
-    enumerate_ir_cameras()
+fn opens_as_trusted(path: &str, allow_external: bool) -> bool {
+    // Camera::open enforces the GREY pixel format and sane geometry.
+    Camera::open(path).is_ok_and(|cam| allow_external || cam.is_built_in())
+}
+
+pub fn detect_ir_camera(allow_external: bool) -> Option<String> {
+    enumerate_ir_cameras(allow_external)
         .into_iter()
         .next()
         .map(|(path, _)| path)
@@ -500,10 +506,11 @@ pub fn detect_ir_camera() -> Option<String> {
 ///
 /// Lets an unprivileged setting name *which* IR sensor to use without letting
 /// it name an arbitrary video source: the device must live under `/dev`, carry
-/// an IR-looking name in sysfs, and open as a GREY capture node. Selecting
+/// an IR-looking name in sysfs, open as a GREY capture node, and be built in
+/// unless `allow_external` is set. Selecting
 /// among the sensors physically present is a preference; pointing the
 /// authentication camera at some other stream is not.
-pub fn is_ir_capture_device(path: &str) -> bool {
+pub fn is_ir_capture_device(path: &str, allow_external: bool) -> bool {
     let Some(node) = path.strip_prefix("/dev/") else {
         return false;
     };
@@ -521,8 +528,7 @@ pub fn is_ir_capture_device(path: &str) -> bool {
         return false;
     }
 
-    // Camera::open enforces the GREY pixel format and sane geometry.
-    Camera::open(path).is_ok()
+    opens_as_trusted(path, allow_external)
 }
 
 #[cfg(test)]
