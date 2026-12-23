@@ -166,13 +166,9 @@ else
     MODULE_PROBLEM="there is no $MODULE_ARTIFACT and no Rust toolchain to build it"
 fi
 
-# ---- Install binaries ----
-echo "Installing binaries..."
-install -Dm755 "$ARTIFACT_DIR/face-auth" "$BIN_DIR/face-auth"
-install -Dm755 "$ARTIFACT_DIR/face-enroll" "$BIN_DIR/face-enroll"
-install -Dm755 wallet/face-wallet "$BIN_DIR/face-wallet"
-
 # ---- Install models ----
+# Before the binaries, which need them: if this fails, an installed earlier
+# version keeps working.
 # Staged in a private mktemp directory. A fixed /tmp path can be pre-created by
 # another user, who then owns it and can swap the file between the checksum
 # check and the install.
@@ -218,8 +214,11 @@ fetch() {
 install_model() {
     local name="$1" want="$2" source="models/$1"
     if [ -f "$SHARE_DIR/$name" ]; then
-        echo "$name is already installed"
-        return 0
+        if verify "$SHARE_DIR/$name" "$want"; then
+            echo "$name is already installed"
+            return 0
+        fi
+        echo "Replacing it."
     fi
     if [ ! -f "$source" ]; then
         source="$WORK_DIR/$name"
@@ -233,14 +232,23 @@ install_model() {
         unzip -ojq "$WORK_DIR/buffalo_sc.zip" "*$name" -d "$WORK_DIR/" || return 1
     fi
     verify "$source" "$want" || return 1
-    install -Dm644 "$source" "$SHARE_DIR/$name"
+    # Checked one by one: the caller's `||` turns `set -e` off in here. Renamed
+    # into place, so that a full disk cannot leave half a model.
+    install -Dm644 "$source" "$SHARE_DIR/$name.new" || return 1
+    mv -f "$SHARE_DIR/$name.new" "$SHARE_DIR/$name" || return 1
     echo "Installed $name"
 }
 
 echo "Installing models..."
 install_model w600k_mbf.onnx "$MODEL_CHECKSUM" || exit 1
 install_model det_500m.onnx "$DETECTOR_CHECKSUM" || exit 1
-# The detector of earlier versions. Only now that its replacement is in place.
+# ---- Install binaries ----
+echo "Installing binaries..."
+install -Dm755 "$ARTIFACT_DIR/face-auth" "$BIN_DIR/face-auth"
+install -Dm755 "$ARTIFACT_DIR/face-enroll" "$BIN_DIR/face-enroll"
+install -Dm755 wallet/face-wallet "$BIN_DIR/face-wallet"
+
+# The detector of earlier versions, which nothing uses any more.
 rm -f "$SHARE_DIR/version-slim-320.onnx"
 
 echo "Installing config..."
@@ -406,8 +414,14 @@ if [ -n "$(find "$VAR_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ];
     for store in "$VAR_DIR"/*/embeddings.bin; do
         [ -f "$store" ] || continue
         if [ "$(od -An -tu4 -N4 "$store" | tr -d ' ')" = 1 ]; then
+            # The store was once writable by everyone, so a name may be made up
+            # to look like something else. Only a real account gets a command.
             account="$(basename "$(dirname "$store")")"
-            warn "the saved face of $account is from an older version and is no longer accepted. Until it is enrolled again, use the password: sudo face-enroll --user $account"
+            if [[ "$account" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] && getent passwd "$account" >/dev/null; then
+                warn "the saved face of $account is from an older version and is no longer accepted. Until it is enrolled again, use the password: sudo face-enroll --user $account"
+            else
+                warn "$VAR_DIR has a saved face from an older version for $(printf '%q' "$account"), which is not an account here. It is not used."
+            fi
         fi
     done
 

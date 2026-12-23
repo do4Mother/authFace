@@ -344,6 +344,60 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    /// `portrait.png` next to the models: any picture of one face, such as the
+    /// public-domain astronaut of scikit-image. Shown 340 pixels high.
+    fn portrait_in_a_room(dir: &str, room: impl Fn(u32, u32) -> u8) -> IrFrame {
+        let portrait = image::open(format!("{dir}/portrait.png")).unwrap().to_luma8();
+        let portrait = image::imageops::resize(
+            &portrait,
+            340,
+            340,
+            image::imageops::FilterType::Triangle,
+        );
+        let data = (0..640u32 * 360)
+            .map(|i| {
+                let (x, y) = (i % 640, i / 640);
+                let grey = match (x.checked_sub(150), y.checked_sub(10)) {
+                    (Some(u), Some(v)) if u < 340 && v < 340 => portrait.get_pixel(u, v).0[0],
+                    _ => room(x, y),
+                };
+                grey as u16 * 257
+            })
+            .collect();
+        IrFrame { data, width: 640, height: 360 }
+    }
+
+    #[test]
+    #[ignore = "needs FACE_AUTH_TEST_MODELS"]
+    fn the_room_does_not_change_the_match() {
+        let dir = std::env::var("FACE_AUTH_TEST_MODELS").expect("FACE_AUTH_TEST_MODELS");
+        let mut auth = FaceAuth {
+            config: FaceAuthConfig::default(),
+            encoder: FaceEncoder::new(&format!("{dir}/w600k_mbf.onnx")).unwrap(),
+            detector: FaceDetector::new(&format!("{dir}/det_500m.onnx"), 0.5).unwrap(),
+        };
+        let dark = portrait_in_a_room(&dir, |_, _| 10);
+        let bright = portrait_in_a_room(&dir, |x, y| if (x / 40 + y / 40) % 2 == 0 { 230 } else { 90 });
+
+        let face = auth.detector.find_face(&dark).unwrap().expect("a face");
+        let [left, top, right, bottom] = face.bbox;
+        assert!(left > 150.0 && top > 10.0 && right < 490.0 && bottom < 350.0, "{face:?}");
+
+        let similarity =
+            |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let a = auth.embed(&dark).unwrap().unwrap();
+        let b = auth.embed(&bright).unwrap().unwrap();
+        assert!(similarity(&a, &b) > 0.95, "{}", similarity(&a, &b));
+
+        // The same comparison notices the room when it is let in.
+        let mut whole = |frame: &IrFrame| {
+            let input = crate::preprocess::preprocess_ir_frame(frame).unwrap();
+            auth.encoder.encode(input.view()).unwrap()
+        };
+        let (a, b) = (whole(&dark), whole(&bright));
+        assert!(similarity(&a, &b) < 0.9, "{}", similarity(&a, &b));
+    }
+
     #[test]
     fn window_with_only_failed_captures_returns_the_error() {
         let result = close_window(0, Some(anyhow::anyhow!("Capture timed out after 5000ms")));

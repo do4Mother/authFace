@@ -503,6 +503,13 @@ case_failed_checksum_keeps_pam() {
     pam_unchanged
 }
 
+# getent that knows only this account.
+with_account() {
+    printf '#!/bin/bash\n[ "$1 $2" = "passwd %s" ] && echo "%s:x:1000:1000::/home/%s:/bin/sh"\n' \
+        "$1" "$1" "$1" >"$BOX/bin/getent"
+    chmod +x "$BOX/bin/getent"
+}
+
 case_old_detector_is_removed() {
     installed
     echo old >/usr/local/share/face-auth/version-slim-320.onnx
@@ -517,11 +524,46 @@ case_failed_checksum_keeps_old_detector() {
     installed
     echo old >/usr/local/share/face-auth/version-slim-320.onnx
     rm /usr/local/share/face-auth/det_500m.onnx
+    echo "installed before" >/usr/local/bin/face-auth
+    cp /usr/local/bin/face-auth "$BOX/before"
     mkdir "$REPO/models"
     echo "wrong model" >"$REPO/models/det_500m.onnx"
     deploy
     expect_failure
     present /usr/local/share/face-auth/version-slim-320.onnx
+    same /usr/local/bin/face-auth "$BOX/before"
+}
+
+# As on a full disk. The step must not be reported as done.
+case_failed_model_copy_stops_the_install() {
+    installed
+    echo old >/usr/local/share/face-auth/version-slim-320.onnx
+    rm /usr/local/share/face-auth/det_500m.onnx
+    mkdir "$REPO/models"
+    echo stub >"$REPO/models/det_500m.onnx"
+    cat >"$BOX/bin/install" <<'INSTALL'
+#!/bin/bash
+case "$*" in
+    *det_500m*) echo "install: No space left on device" >&2; exit 1 ;;
+esac
+exec "$TOP/tools/install" "$@"
+INSTALL
+    chmod +x "$BOX/bin/install"
+    deploy
+    expect_failure
+    not_said "installed det_500m|install complete"
+    absent /usr/local/share/face-auth/det_500m.onnx
+    present /usr/local/share/face-auth/version-slim-320.onnx
+}
+
+case_damaged_model_is_replaced() {
+    installed
+    echo "half a mod" >/usr/local/share/face-auth/det_500m.onnx
+    mkdir "$REPO/models"
+    echo stub >"$REPO/models/det_500m.onnx"
+    deploy
+    expect_status 0
+    same /usr/local/share/face-auth/det_500m.onnx "$REPO/models/det_500m.onnx"
 }
 
 case_pinned_old_detector_is_reported() {
@@ -541,6 +583,7 @@ case_old_saved_face_is_reported() {
     not_said "older version"
     mkdir -p /var/lib/face-auth/anna
     printf '\1\0\0\0rest' >/var/lib/face-auth/anna/embeddings.bin
+    with_account anna
     cp /var/lib/face-auth/anna/embeddings.bin "$BOX/before"
     deploy
     expect_status 0
@@ -550,6 +593,21 @@ case_old_saved_face_is_reported() {
     printf '\2\0\0\0rest' >/var/lib/face-auth/anna/embeddings.bin
     deploy
     not_said "older version"
+}
+
+# The store was once writable by everyone, so its names cannot be trusted.
+case_planted_name_is_not_in_a_command() {
+    local name=$'x; touch pwned\e[2J'
+    installed
+    with_account anna
+    mkdir -p "/var/lib/face-auth/$name" /var/lib/face-auth/nobody-here
+    printf '\1\0\0\0rest' | tee "/var/lib/face-auth/$name/embeddings.bin" \
+        >/var/lib/face-auth/nobody-here/embeddings.bin
+    deploy
+    expect_status 0
+    said "warning:.*older version"
+    not_said "--user (x|nobody-here)"
+    ! grep -q $'\e' "$OUT" || fail "raw escape character in the output"
 }
 
 case_backups_never_contain_our_line() {
@@ -1189,6 +1247,10 @@ mkdir "$TOP/repo"
 for item in Cargo.toml Cargo.lock README.md crates config pam selinux systemd wallet deploy.sh uninstall.sh; do
     cp -a "$SOURCE/$item" "$TOP/repo/"
 done
+
+# The models are stubs.
+STUB_SUM="$(echo stub | sha256sum | cut -d' ' -f1)"
+sed -i -E "s/^(MODEL|DETECTOR)_CHECKSUM=.*/\\1_CHECKSUM=\"$STUB_SUM\"/" "$TOP/repo/deploy.sh"
 
 # The command deploy.sh uses; case_builds_when_nothing_prebuilt checks that.
 MODULE_TARGET="${CARGO_TARGET_DIR:-$TOP/target}"
