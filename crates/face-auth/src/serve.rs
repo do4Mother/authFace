@@ -292,8 +292,9 @@ fn measurement_line(user: &str, answered: Duration, measured: &Measurement) -> S
     };
     format!(
         "movement check for user {user} (not used yet): {outcome}, nose moved {:.2} of {PASS_MARK:.2}, \
-         face matched after {:.1} s, screen answered after {:.1} s, {} pictures, {} restarts",
+         largest step {:.2}, face matched after {:.1} s, screen answered after {:.1} s, {} pictures, {} restarts",
         measured.moved,
+        measured.largest_step,
         measured.matched_after.as_secs_f32(),
         answered.as_secs_f32(),
         measured.pictures,
@@ -521,6 +522,7 @@ mod tests {
             matched_after: Duration::from_millis(640),
             passed_after: Some(Duration::from_millis(2310)),
             moved: 0.213,
+            largest_step: 0.071,
             pictures: 17,
             restarts: 1,
             watched: Duration::from_millis(5640),
@@ -530,7 +532,7 @@ mod tests {
         assert_eq!(
             line(&measured),
             "movement check for user alice (not used yet): would pass after 2.3 s, \
-             nose moved 0.21 of 0.18, face matched after 0.6 s, screen answered after 0.9 s, \
+             nose moved 0.21 of 0.18, largest step 0.07, face matched after 0.6 s, screen answered after 0.9 s, \
              17 pictures, 1 restarts"
         );
         measured.passed_after = None;

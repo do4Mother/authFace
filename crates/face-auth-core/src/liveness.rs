@@ -35,6 +35,7 @@ pub struct Movement {
     odd: Option<Sample>,
     last_seen: Duration,
     moved: f32,
+    largest_step: f32,
     passed_after: Option<Duration>,
     restarts: u32,
 }
@@ -75,6 +76,9 @@ impl Movement {
         }
         self.odd = None;
         self.run.push(sample);
+        if let [.., before, last] = self.run.as_slice() {
+            self.largest_step = self.largest_step.max(last.step(before));
+        }
         self.moved = self.moved.max(spread(&self.run));
         if self.moved >= PASS_MARK && self.passed_after.is_none() {
             self.passed_after = Some(at);
@@ -93,6 +97,12 @@ impl Movement {
     /// The furthest in any run.
     pub fn moved(&self) -> f32 {
         self.moved
+    }
+
+    /// Of the nose, between two pictures of a run. Shows whether `MAX_STEP` could be
+    /// lower without refusing real heads.
+    pub fn largest_step(&self) -> f32 {
+        self.largest_step
     }
 
     pub fn passed_after(&self) -> Option<Duration> {
@@ -355,6 +365,20 @@ mod tests {
             assert!(movement.moved() < 0.001, "{wrong}: {movement:?}");
             assert_eq!(movement.restarts(), 0, "{wrong}");
         }
+    }
+
+    #[test]
+    fn the_largest_step_is_kept() {
+        let mut movement = Movement::default();
+        // Sideways, as shares of the distance between the eyes.
+        for (i, x) in [0.0, 0.02, 0.10, 0.11].into_iter().enumerate() {
+            let mut face = TEMPLATE;
+            face[2][0] += x * (TEMPLATE[1][0] - TEMPLATE[0][0]);
+            movement.matched(&face, PICTURE * i as u32);
+        }
+        assert!((movement.largest_step() - 0.08).abs() < 0.005, "{movement:?}");
+        movement.interrupted();
+        assert!((movement.largest_step() - 0.08).abs() < 0.005);
     }
 
     #[test]

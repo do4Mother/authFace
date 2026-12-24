@@ -63,6 +63,8 @@ pub struct Measurement {
     /// `None` if the check would not have passed.
     pub passed_after: Option<Duration>,
     pub moved: f32,
+    /// Of the nose, between two pictures.
+    pub largest_step: f32,
     /// Those with a matching face.
     pub pictures: u32,
     pub restarts: u32,
@@ -500,6 +502,7 @@ fn scan_and_measure(
         matched_after: matched_at - start,
         passed_after: movement.passed_after(),
         moved: movement.moved(),
+        largest_step: movement.largest_step(),
         pictures: pictures.get(),
         restarts: movement.restarts(),
         watched: start.elapsed(),
