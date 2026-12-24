@@ -30,8 +30,10 @@ minutes. Other light, positions and days are not covered.
 - A scan succeeds only when the face matches **and** the movement has passed, in one
   unbroken run of matching pictures. This holds for the lock screen, `sudo` and login.
 - The scan window stays 5 seconds. If a matching face is in view when it ends, the scan
-  goes on until 8 seconds from its start, or until the face is gone. A configured window
-  longer than 8 seconds is not extended.
+  goes on until 8 seconds from its start, or until the face has been gone for 0.6
+  seconds. A configured window longer than 8 seconds is not extended.
+- A configured pause between pictures counts as 200 ms at most. Pictures further apart
+  than 0.6 seconds never show a movement.
 - The camera goes off as soon as the scan ends. Nothing is measured after an unlock.
 - A matching face without enough movement gives "no match". The log says so, with how
   far the nose moved, so it can be told from a wrong face.

@@ -69,7 +69,7 @@ scan_duration_ms = 5000
 #
 # Zero is right for almost everyone: the scan loop is already paced by the
 # camera and by inference, so it cannot spin. Raise it only to trade unlock
-# speed for CPU.
+# speed for CPU. With liveness = "on", more than 200 counts as 200.
 scan_interval_ms = 0
 
 # Head turn check, against flat photos: "off" (default), "log" or "on".

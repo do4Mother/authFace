@@ -15,7 +15,7 @@ use std::time::Duration;
 pub const PASS_MARK: f32 = 0.18;
 
 /// Pictures come about every 130 ms.
-const MAX_GAP: Duration = Duration::from_millis(600);
+pub(crate) const MAX_GAP: Duration = Duration::from_millis(600);
 /// Between two pictures, as a share of the size of the face.
 const MAX_JUMP: f32 = 0.5;
 const MAX_RESIZE: f32 = 1.25;

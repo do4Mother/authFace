@@ -26,7 +26,7 @@ use crate::guided::{only_face, Seen};
 use crate::handover::Handover;
 use crate::inference::FaceEncoder;
 use crate::limit::{Attempt, ScanLimit};
-use crate::liveness::Movement;
+use crate::liveness::{Movement, MAX_GAP};
 use crate::storage::EmbeddingStore;
 use crate::verify::verify_embedding;
 use anyhow::Result;
@@ -75,7 +75,7 @@ enum Judged {
 #[derive(Debug, Clone, Copy)]
 struct Window {
     usual: Duration,
-    /// While a matching face is in view that has not turned enough yet.
+    /// As long as a matching face is in view that has not turned enough yet.
     longest: Duration,
 }
 
@@ -87,17 +87,17 @@ impl Window {
     }
 }
 
-/// For callers that cannot measure after a match.
-fn without_measuring(liveness: Liveness) -> Liveness {
-    match liveness {
-        Liveness::Log => Liveness::Off,
-        Liveness::Off | Liveness::On => liveness,
-    }
-}
-
 /// From the start of the scan, for turning the head. The lock screen service has 15
 /// seconds in all, of which it may spend 6 waiting for the scan before this one.
 const TURN_LIMIT: Duration = Duration::from_secs(8);
+
+/// How long the extra time goes on without a matching face. Turning is when one is
+/// most likely to be missed for a picture or two.
+const LOST_FACE_PATIENCE: Duration = MAX_GAP;
+
+/// With `liveness = "on"`, whatever the setting says. Pictures further apart than
+/// [`MAX_GAP`] would never show a movement, and taking one needs time as well.
+const MAX_TURN_INTERVAL_MS: u64 = 200;
 
 /// After a match, with `liveness = "log"`.
 const MEASURE_AFTER_MATCH: Duration = Duration::from_secs(5);
@@ -250,9 +250,7 @@ impl FaceAuth {
         interval_ms: u64,
         stop: &dyn Fn() -> bool,
     ) -> Result<Outcome> {
-        let measure = Measure { on_match: &mut || {}, stop: &|| false };
-        let liveness = without_measuring(self.config.liveness());
-        self.scan(user, duration_ms, interval_ms, stop, liveness, measure)
+        self.scan(user, duration_ms, interval_ms, stop, None)
             .map(|(outcome, _)| outcome)
     }
 
@@ -272,7 +270,7 @@ impl FaceAuth {
         stop_measuring: &dyn Fn() -> bool,
     ) -> Result<(Outcome, Option<Measurement>)> {
         let measure = Measure { on_match, stop: stop_measuring };
-        self.scan(user, duration_ms, interval_ms, stop, self.config.liveness(), measure)
+        self.scan(user, duration_ms, interval_ms, stop, Some(measure))
     }
 
     fn scan(
@@ -281,8 +279,7 @@ impl FaceAuth {
         duration_ms: u64,
         interval_ms: u64,
         stop: &dyn Fn() -> bool,
-        liveness: Liveness,
-        measure: Measure<'_>,
+        measure: Option<Measure<'_>>,
     ) -> Result<(Outcome, Option<Measurement>)> {
         let t0 = Instant::now();
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
@@ -297,13 +294,6 @@ impl FaceAuth {
         let (timeout, threshold) = (self.config.capture_timeout_ms(), self.config.threshold());
         let (encoder, detector) = (&mut self.encoder, &mut self.detector);
         let wanted = || handover.is_some_and(Handover::asked);
-        let mut on_match = || {
-            if let Some(handover) = handover {
-                handover.clear();
-            }
-            (measure.on_match)();
-        };
-        let measure = Measure { on_match: &mut on_match, stop: &|| (measure.stop)() || wanted() };
         let mut capture = |stop: &dyn Fn() -> bool| cam.capture_illuminated_frame_until(timeout, stop);
         let mut look = |frame: &IrFrame| {
             let Some((embedding, landmarks)) = embed(encoder, detector, frame)? else {
@@ -311,9 +301,20 @@ impl FaceAuth {
             };
             Ok(Some((verify_embedding(&embedding, &store, threshold)?, landmarks)))
         };
-        let window = Window::new(duration_ms, liveness);
-        scan_and_measure(
-            attempt, window, interval_ms, stop, liveness, measure, &mut capture, &mut look,
+        let Some(measure) = measure else {
+            return scan_by_config(
+                &self.config, attempt, duration_ms, interval_ms, stop, None, &mut capture, &mut look,
+            );
+        };
+        let mut on_match = || {
+            if let Some(handover) = handover {
+                handover.clear();
+            }
+            (measure.on_match)();
+        };
+        let measure = Measure { on_match: &mut on_match, stop: &|| (measure.stop)() || wanted() };
+        scan_by_config(
+            &self.config, attempt, duration_ms, interval_ms, stop, Some(measure), &mut capture, &mut look,
         )
     }
 
@@ -505,6 +506,33 @@ type Capture<'a> = &'a mut dyn FnMut(&dyn Fn() -> bool) -> Result<IrFrame>;
 /// Whether the face in a picture matches and where it is, or `None` without one.
 type Look<'a> = &'a mut dyn FnMut(&IrFrame) -> Result<Option<(bool, Landmarks)>>;
 
+/// Scan as `config` asks for. Every scan goes through here, so that no caller can
+/// leave out the check. Without `measure`, `"log"` is the same as `"off"`.
+#[allow(clippy::too_many_arguments)]
+fn scan_by_config(
+    config: &FaceAuthConfig,
+    attempt: Attempt<'_>,
+    duration_ms: u64,
+    interval_ms: u64,
+    stop: &dyn Fn() -> bool,
+    measure: Option<Measure<'_>>,
+    capture: Capture<'_>,
+    look: Look<'_>,
+) -> Result<(Outcome, Option<Measurement>)> {
+    let liveness = match (config.liveness(), &measure) {
+        (Liveness::Log, None) => Liveness::Off,
+        (liveness, _) => liveness,
+    };
+    let window = Window::new(duration_ms, liveness);
+    let scan = |measure: Measure<'_>| {
+        scan_and_measure(attempt, window, interval_ms, stop, liveness, measure, capture, look)
+    };
+    match measure {
+        Some(measure) => scan(measure),
+        None => scan(Measure { on_match: &mut || {}, stop: &|| false }),
+    }
+}
+
 /// Decide as [`scan_pictures`] does. Then, with [`Liveness::Log`] and after a
 /// match, let the user in and only after that go on measuring.
 #[allow(clippy::too_many_arguments)]
@@ -539,6 +567,10 @@ fn scan_and_measure(
         } else {
             Judged::Unproven { moved: movement.moved() }
         }))
+    };
+    let interval_ms = match liveness {
+        Liveness::On => interval_ms.min(MAX_TURN_INTERVAL_MS),
+        Liveness::Off | Liveness::Log => interval_ms,
     };
     // A camera that goes silent must not hold up the end of a scan with the check on.
     let late = || liveness == Liveness::On && start.elapsed() >= window.longest;
@@ -692,11 +724,11 @@ fn scan_pictures(
         }
 
         let judged = judge(&frame)?;
-        deadline = t0 + window.usual;
         match judged {
             None => {}
             Some(Judged::Unproven { moved }) => {
-                deadline = t0 + window.longest;
+                let until = Instant::now() + LOST_FACE_PATIENCE;
+                deadline = until.clamp(t0 + window.usual, t0 + window.longest);
                 let since = unproven.map_or_else(Instant::now, |(since, _)| since);
                 unproven = Some((since, moved));
             }
@@ -940,14 +972,6 @@ mod tests {
         assert_eq!(times(5000, Liveness::Log), (5000, 5000));
     }
 
-    /// `sudo` and login end here.
-    #[test]
-    fn only_measuring_is_left_out() {
-        assert_eq!(without_measuring(Liveness::On), Liveness::On);
-        assert_eq!(without_measuring(Liveness::Log), Liveness::Off);
-        assert_eq!(without_measuring(Liveness::Off), Liveness::Off);
-    }
-
     #[test]
     fn on_lets_in_a_turning_head() {
         let (outcome, pictures) = scan_with_check(None, &|n| Some((true, turning(n))));
@@ -984,13 +1008,102 @@ mod tests {
         assert_eq!(outcome, Outcome::Match);
     }
 
+    /// A scan with the check on, for up to 4 seconds while a face matches. `head` gets
+    /// the milliseconds since the start.
+    fn timed_scan_with_check(
+        usual_ms: u64,
+        interval_ms: u64,
+        head: &dyn Fn(u32) -> Option<(bool, f32)>,
+    ) -> (Outcome, Duration) {
+        let start = Instant::now();
+        let window =
+            Window { usual: Duration::from_millis(usual_ms), longest: Duration::from_secs(4) };
+        let (outcome, _) = scan_and_measure(
+            Attempt::start(None, limit::now).unwrap(),
+            window,
+            interval_ms,
+            &|| false,
+            Liveness::On,
+            Measure { on_match: &mut || {}, stop: &|| false },
+            &mut |_| {
+                std::thread::sleep(Duration::from_millis(20));
+                picture()
+            },
+            &mut |_| {
+                Ok(head(start.elapsed().as_millis() as u32).map(|(matched, moved)| {
+                    let mut face = align::TEMPLATE;
+                    face[2][0] += moved;
+                    (matched, face)
+                }))
+            },
+        )
+        .unwrap();
+        (outcome, start.elapsed())
+    }
+
     #[test]
     fn on_ends_soon_after_the_face_is_gone() {
-        let start = Instant::now();
-        let there = || start.elapsed() < Duration::from_millis(150);
-        let (outcome, _) = scan_with_check(None, &|_| there().then_some((true, 0.0)));
+        let (outcome, took) = timed_scan_with_check(200, 0, &|ms| (ms < 300).then_some((true, 0.0)));
         assert!(matches!(outcome, Outcome::NotTurned { .. }), "{outcome:?}");
-        assert!(start.elapsed() < Duration::from_millis(350), "{:?}", start.elapsed());
+        assert!((600..2000).contains(&took.as_millis()), "{took:?}");
+    }
+
+    /// Turning is when the detector is most likely to miss a face, or the
+    /// recogniser to doubt it.
+    #[test]
+    fn on_survives_a_lost_face_in_the_extra_time() {
+        for lost in [None, Some((false, 0.0))] {
+            let (outcome, took) = timed_scan_with_check(200, 0, &|ms| match ms {
+                0..300 => Some((true, 0.0)),
+                300..400 => lost,
+                _ => Some((true, (ms - 400) as f32 * 0.02)),
+            });
+            assert_eq!(outcome, Outcome::Match, "{lost:?} {took:?}");
+        }
+    }
+
+    /// Pictures too far apart would never make a run.
+    #[test]
+    fn a_long_interval_does_not_rule_out_turning() {
+        let (outcome, _) = timed_scan_with_check(3500, 1000, &|ms| Some((true, ms as f32 * 0.008)));
+        assert_eq!(outcome, Outcome::Match);
+    }
+
+    /// What `sudo` and login get, from the setting to the answer.
+    #[test]
+    fn the_setting_decides_without_measuring() {
+        let scan = |liveness, turns: bool| {
+            let start = Instant::now();
+            let config = FaceAuthConfig { liveness: Some(liveness), ..FaceAuthConfig::default() };
+            let mut pictures = 0;
+            let (outcome, measured) = scan_by_config(
+                &config,
+                Attempt::start(None, limit::now).unwrap(),
+                5000,
+                0,
+                &|| start.elapsed() > Duration::from_millis(500),
+                None,
+                &mut |_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    picture()
+                },
+                &mut |_| {
+                    pictures += 1;
+                    let mut face = align::TEMPLATE;
+                    face[2][0] += if turns { turning(pictures) } else { 0.0 };
+                    Ok(Some((true, face)))
+                },
+            )
+            .unwrap();
+            assert_eq!(measured, None);
+            (outcome, pictures)
+        };
+        assert_eq!(scan(Liveness::On, false).0, Outcome::Stopped);
+        let (outcome, pictures) = scan(Liveness::On, true);
+        assert!(outcome == Outcome::Match && pictures > 1, "{outcome:?} {pictures}");
+        for liveness in [Liveness::Off, Liveness::Log] {
+            assert_eq!(scan(liveness, false), (Outcome::Match, 1), "{liveness:?}");
+        }
     }
 
     #[test]
