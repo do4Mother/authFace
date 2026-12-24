@@ -11,12 +11,16 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Also the runtime directory of the lock screen service.
 pub const LIMIT_DIR: &str = "/run/face-auth";
 pub const MAX_FAILURES: u32 = 5;
 /// From the last failure.
 pub const PAUSE_SECS: u64 = 600;
+/// How long a face may match without proving that it is solid, from the first
+/// picture of it, until the scan counts as failed.
+pub const UNPROVEN_LIMIT: Duration = Duration::from_secs(3);
 
 /// The count of failed scans of one account.
 #[derive(Debug)]
@@ -144,7 +148,8 @@ impl<'a> Attempt<'a> {
         Ok(Self { limit, counted: false })
     }
 
-    /// To be called for every picture of a face, before acting on the result.
+    /// To be called for every picture of a face that is let in or refused, before
+    /// acting on the result.
     pub fn judged(&mut self, matched: bool, now: impl FnOnce() -> Result<u64>) -> Result<()> {
         let Some(limit) = self.limit else {
             return Ok(());
@@ -152,10 +157,24 @@ impl<'a> Attempt<'a> {
         if matched {
             return limit.clear();
         }
-        if !self.counted {
-            limit.failed(now)?;
-            self.counted = true;
+        self.count(now)
+    }
+
+    /// To be called while a scan goes on in which a face has matched, `watched` ago,
+    /// but was not let in. Never clears the count: a photo of the user matches too.
+    pub fn unproven(&mut self, watched: Duration, now: impl FnOnce() -> Result<u64>) -> Result<()> {
+        if watched < UNPROVEN_LIMIT {
+            return Ok(());
         }
+        self.count(now)
+    }
+
+    fn count(&mut self, now: impl FnOnce() -> Result<u64>) -> Result<()> {
+        let Some(limit) = self.limit.filter(|_| !self.counted) else {
+            return Ok(());
+        };
+        limit.failed(now)?;
+        self.counted = true;
         Ok(())
     }
 }
@@ -296,6 +315,30 @@ mod tests {
             Attempt::start(Some(&limit), at(100)).unwrap().judged(false, at(100)).unwrap();
         }
         assert!(pause(limit.check(at(100))).is_some());
+    }
+
+    #[test]
+    fn an_unproven_face_counts_once_after_three_seconds() {
+        let dir = Dir::new("unproven");
+        let limit = dir.limit("anna");
+        let mut attempt = Attempt::start(Some(&limit), at(100)).unwrap();
+        attempt.unproven(Duration::from_millis(2999), at(100)).unwrap();
+        assert_eq!(fs::read_to_string(dir.file("anna")).unwrap(), "");
+        for millis in [3000, 4000, 8000] {
+            attempt.unproven(Duration::from_millis(millis), at(100)).unwrap();
+        }
+        attempt.judged(false, at(100)).unwrap();
+        assert_eq!(limit.failed(at(100)).unwrap(), 2);
+    }
+
+    #[test]
+    fn an_unproven_face_does_not_clear_the_count() {
+        let dir = Dir::new("photo");
+        let limit = dir.limit("anna");
+        limit.failed(at(100)).unwrap();
+        let mut attempt = Attempt::start(Some(&limit), at(100)).unwrap();
+        attempt.unproven(Duration::ZERO, at(100)).unwrap();
+        assert_eq!(limit.failed(at(100)).unwrap(), 2);
     }
 
     #[test]
