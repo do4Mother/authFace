@@ -71,7 +71,7 @@ sudo ./deploy.sh
 sudo face-enroll --user $USER
 
 # 3. Test sudo
-sudo -k && sudo true   # triggers IR camera → exit 0
+sudo true   # press Allow in the notification, and look at the camera
 
 # 4. (Optional) Install the settings GUI
 sudo ./deploy-gui.sh
@@ -446,17 +446,40 @@ No `timeout`, `setenv`, or `env_pass` flags are needed — face-auth reads the c
 (not stdin) and takes the account from `PAM_USER`, which `pam_exec` sets. Without
 `PAM_USER` it exits with an error instead of guessing.
 
-**`sudo` does not scan every time.** By default it remembers a successful check,
-by face or password, for about 5 minutes in the same terminal. To make it scan
-every time:
+**`sudo` asks before it scans.** A scan is quick and silent, so a program that runs
+`sudo` could get root while you sit at the computer and notice nothing. A
+notification therefore shows the command and which program it came from:
+
+```
+Allow sudo?
+sudo pacman -Syu
+from: konsole › fish
+             [ Allow ]  [ Decline ]
+```
+
+The camera starts only after **Allow**. `sudo` asks for the password, without a scan,
+if you decline, close the notification or do not answer within 20 seconds, and also
+if it cannot be shown. It needs a desktop session and `/usr/bin/notify-send`
+(`libnotify`). If you use a text console while your desktop is open too, the question
+appears on the desktop. After a mistyped
+password `sudo` starts over, and asks again.
+
+This is for requests that you did not notice. **It does not stop malware that already
+runs in your account**, which could press the button itself. The program names are
+only a hint, because programs choose their own.
+
+**`sudo` asks every time.** Normally it remembers a success for about 5 minutes in
+the same terminal, and a program there could use it unnoticed. `deploy.sh` turns that
+off with `/etc/sudoers.d/face-auth-timeout`, for passwords too. To have it remember
+again, for example for 5 minutes:
 
 ```bash
-echo 'Defaults timestamp_timeout=0' | sudo install -m 0440 /dev/stdin /etc/sudoers.d/face-auth-timeout
+echo 'Defaults timestamp_timeout=5' | sudo install -m 0440 /dev/stdin /etc/sudoers.d/face-auth-timeout
 sudo visudo -c   # must report no errors
 ```
 
-To undo it: `sudo rm /etc/sudoers.d/face-auth-timeout`. The uninstaller leaves
-this file alone.
+`deploy.sh` and `uninstall.sh` leave the file alone once you have changed it.
+Otherwise the uninstaller removes it.
 
 ### Login managers (Plasma Login Manager and SDDM)
 

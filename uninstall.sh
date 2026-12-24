@@ -213,6 +213,16 @@ for service in sudo swaylock gdm-password; do
     fi
 done
 
+# Content as in deploy.sh. Anything else is not ours.
+SUDO_TIMEOUT="/etc/sudoers.d/face-auth-timeout"
+if [ ! -L "$SUDO_TIMEOUT" ] && [ -f "$SUDO_TIMEOUT" ] \
+    && [ "$(cat "$SUDO_TIMEOUT")" = "Defaults timestamp_timeout=0" ]; then
+    rm -f "$SUDO_TIMEOUT"
+    echo "Removed $SUDO_TIMEOUT: sudo remembers a success again"
+elif [ -L "$SUDO_TIMEOUT" ] || [ -e "$SUDO_TIMEOUT" ]; then
+    echo "$SUDO_TIMEOUT has other settings than ours and was kept."
+fi
+
 echo "Removing SELinux policy module..."
 semodule -r face_auth 2>/dev/null || true
 

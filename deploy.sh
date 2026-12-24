@@ -14,6 +14,10 @@ VAR_DIR="/var/lib/face-auth"
 SELINUX_DIR="/usr/local/share/face-auth/selinux"
 MODULE="/usr/local/lib/security/pam_authface.so"
 
+# Also in uninstall.sh, which removes the file only if it has this content.
+SUDO_TIMEOUT="/etc/sudoers.d/face-auth-timeout"
+SUDO_TIMEOUT_LINE="Defaults timestamp_timeout=0"
+
 PAM_LINE="auth       sufficient  pam_exec.so quiet /usr/local/bin/face-auth"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -301,6 +305,41 @@ warn() {
     WARNINGS+=("Warning: $1")
 }
 
+# ---- sudo ----
+#
+# face-auth asks before it scans for sudo, but sudo does not run it again for
+# about 5 minutes after a success in the same terminal. A program there could use
+# sudo unnoticed in that time.
+
+# Fails without touching what is there. A broken file would stop sudo from working,
+# so it is checked first. sudo ignores names with a dot, such as the temporary one.
+install_sudo_timeout() {
+    local checked
+    [ -d "$(dirname "$SUDO_TIMEOUT")" ] || return 1
+    checked="$(mktemp)" || return 1
+    if echo "$SUDO_TIMEOUT_LINE" >"$checked" && visudo -cf "$checked" >/dev/null \
+        && install -o root -g root -m 0440 "$checked" "$SUDO_TIMEOUT.new" \
+        && mv -f "$SUDO_TIMEOUT.new" "$SUDO_TIMEOUT"; then
+        rm -f "$checked"
+        return 0
+    fi
+    rm -f "$checked" "$SUDO_TIMEOUT.new"
+    return 1
+}
+
+if grep -qs "pam_exec\.so.*face-auth" "$PAM_DIR/sudo"; then
+    if [ -L "$SUDO_TIMEOUT" ] || { [ -e "$SUDO_TIMEOUT" ] \
+        && [ "$(cat "$SUDO_TIMEOUT")" != "$SUDO_TIMEOUT_LINE" ]; }; then
+        echo "$SUDO_TIMEOUT has other settings than ours and was kept."
+    elif [ -e "$SUDO_TIMEOUT" ] || install_sudo_timeout; then
+        echo "sudo now asks every time, also for a password ($SUDO_TIMEOUT)"
+    else
+        warn "sudo still remembers a success for a few minutes, because $SUDO_TIMEOUT could not be installed. Programs in the same terminal can use sudo unnoticed in that time."
+    fi
+    [ -x /usr/bin/notify-send ] \
+        || warn "/usr/bin/notify-send is missing, so sudo cannot ask before a face scan and will want the password. Install libnotify."
+fi
+
 if grep -qE '^[[:space:]]*detector_model_path[[:space:]]*=.*version-slim-320' "$CONFIG_DIR/face-auth.toml"; then
     warn "remove the detector_model_path line from $CONFIG_DIR/face-auth.toml. It names the detector of an earlier version, and face unlock does not work until it is gone."
 fi
@@ -463,7 +502,7 @@ echo ""
 echo "  sudo face-enroll --user $ACTUAL_USER"
 echo ""
 echo "Then test:"
-echo "  sudo -k && sudo true    # should authenticate via face"
+echo "  sudo true    # press Allow in the notification, and look at the camera"
 echo "  (lock screen: Super+L, then press a key to unlock)"
 echo ""
 if [ "${#LOGIN_CONFIGURED[@]}" -gt 0 ]; then

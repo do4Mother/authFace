@@ -39,6 +39,14 @@ with a security pass over the whole tree.
   The pause has been tested automatically, but not yet with another person at the
   lock screen.
 
+- **`sudo` asks before it scans a face.** A program that ran `sudo` could get root
+  from a scan that the user did not notice. A notification now shows the command, and
+  the camera starts only after Allow. Otherwise, or if nothing can be shown, `sudo`
+  asks for the password. It asks every time: `deploy.sh` turns off sudo's memory of
+  about 5 minutes, for passwords too. This does not stop malware that already runs in
+  the user's account. Tested automatically with a pretend `notify-send`, but not yet by
+  hand with a real `sudo`, Do Not Disturb or a fullscreen window.
+
 - **A head turn can be required, against flat photos.** With `liveness = "on"` in
   `/etc/face-auth.toml`, a matching face is let in only once the nose has moved like
   that of a solid, turning head. It holds for the lock screen, `sudo` and login. A

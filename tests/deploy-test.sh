@@ -9,7 +9,7 @@ set -euo pipefail
 MODULE=/usr/local/lib/security/pam_authface.so
 MUSL_DIR=target/x86_64-unknown-linux-musl/release
 HOST_SO=target/release/libpam_authface.so
-COVERED="/etc /etc/pam.d /etc/systemd/system /run /sys/fs /usr/local /usr/share /var/lib /usr/lib /usr/lib/pam.d"
+COVERED="/etc /etc/pam.d /etc/sudoers.d /etc/systemd/system /run /sys/fs /usr/local /usr/share /var/lib /usr/lib /usr/lib/pam.d"
 
 # Sources are dated 1 January, so an artifact from the 2nd is current and a
 # source from the 3rd makes it stale.
@@ -48,7 +48,7 @@ gdm_fixture() {
 
 cover() {
     local dir backing
-    mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,run,sysfs,units,pam.d,local/bin,local/lib,varlib,vendor,home}
+    mkdir -p "$BOX"/{etc,etc.work,share,share.work,lib,lib.work,run,sysfs,units,pam.d,sudoers.d,local/bin,local/lib,varlib,vendor,home}
     mkdir -p "$BOX/local/share/face-auth"
     # Directories the settings page goes to. In the scratch layer they are ours to write to.
     mkdir -p "$BOX"/share/{polkit-1/actions,applications} \
@@ -61,8 +61,9 @@ cover() {
     mount -t overlay overlay -o "userxattr,lowerdir=/usr/share,upperdir=$BOX/share,workdir=$BOX/share.work" /usr/share
     mount -t overlay overlay -o "userxattr,lowerdir=/usr/lib,upperdir=$BOX/lib,workdir=$BOX/lib.work" /usr/lib
     mkdir -p /usr/lib/pam.d
-    mkdir -p /etc/systemd/system
+    mkdir -p /etc/systemd/system /etc/sudoers.d
     mount --bind "$BOX/pam.d" /etc/pam.d
+    mount --bind "$BOX/sudoers.d" /etc/sudoers.d
     mount --bind "$BOX/units" /etc/systemd/system
     mount --bind "$BOX/local" /usr/local
     mount --bind "$BOX/varlib" /var/lib
@@ -94,7 +95,7 @@ cover() {
 # to be a mount point, and a write to it has to land in the scratch directory.
 assert_covered() {
     local pair dir backing
-    for pair in /etc:etc /etc/pam.d:pam.d /etc/systemd/system:units /usr/local:local /usr/share:share \
+    for pair in /etc:etc /etc/pam.d:pam.d /etc/sudoers.d:sudoers.d /etc/systemd/system:units /usr/local:local /usr/share:share \
                 /var/lib:varlib /usr/lib:lib /usr/lib/pam.d:vendor /run:run /sys/fs:sysfs \
                 "${HIDDEN[@]}"; do
         dir="${pair%%:*}" backing="$BOX/${pair#*:}"
@@ -296,6 +297,61 @@ case_fresh_install() {
     not_said "sddm"
     not_said "warning: .*plasmalogin"
     grep -q "pam_exec.so quiet" /etc/pam.d/sudo || fail "sudo was not configured"
+}
+
+SUDO_TIMEOUT=/etc/sudoers.d/face-auth-timeout
+
+case_sudo_asks_every_time() {
+    installed
+    [ "$(cat "$SUDO_TIMEOUT")" = "Defaults timestamp_timeout=0" ] || fail "wrong content"
+    [ "$(stat -c '%a %u:%g' "$SUDO_TIMEOUT")" = "440 0:0" ] || fail "wrong mode or owner"
+    said "sudo.* asks every time"
+    snapshot /etc/sudoers.d >"$BOX/first"
+    deploy
+    expect_status 0
+    snapshot /etc/sudoers.d >"$BOX/second"
+    same "$BOX/first" "$BOX/second"
+}
+
+case_sudoers_check_fails() {
+    touch "$BOX/visudo-fails"
+    installed
+    [ -z "$(ls -A /etc/sudoers.d)" ] || fail "left in /etc/sudoers.d: $(ls -A /etc/sudoers.d)"
+    said_times "warning: sudo still remembers" 2
+    not_said "asks every time"
+    said "install complete"
+}
+
+case_own_sudoers_file_is_kept() {
+    echo "Defaults timestamp_timeout=2" >"$SUDO_TIMEOUT"
+    installed
+    said "$SUDO_TIMEOUT.* kept"
+    not_said "asks every time"
+    uninstall
+    expect_status 0
+    said "$SUDO_TIMEOUT.* kept"
+    [ "$(cat "$SUDO_TIMEOUT")" = "Defaults timestamp_timeout=2" ] || fail "the file was changed"
+}
+
+case_no_sudo_installed() {
+    rm /etc/pam.d/sudo
+    installed
+    absent "$SUDO_TIMEOUT"
+    not_said "asks every time|sudo still remembers"
+}
+
+case_no_notify_send() {
+    [ ! -e /usr/bin/notify-send ] || mount --bind /dev/null /usr/bin/notify-send
+    installed
+    said "warning: .*notify-send.*password"
+}
+
+case_uninstall_restores_sudo_memory() {
+    installed
+    present "$SUDO_TIMEOUT"
+    uninstall
+    expect_status 0
+    [ -z "$(ls -A /etc/sudoers.d)" ] || fail "left in /etc/sudoers.d: $(ls -A /etc/sudoers.d)"
 }
 
 case_both_login_managers() {
@@ -1324,13 +1380,19 @@ mkdir "$TOP/tools"
 for dir in /usr/bin /bin /usr/sbin /sbin; do
     find "$dir/" -maxdepth 1 ! -type d -exec ln -sf -t "$TOP/tools" {} +
 done
-for tool in cargo rustc podman docker checkmodule semodule_package semodule curl sudo \
+for tool in cargo rustc podman docker checkmodule semodule_package semodule curl sudo visudo \
             systemd-analyze systemctl selinuxenabled; do
     rm -f "${TOP:?}/tools/${tool:?}"
 done
 printf '#!/bin/bash\necho "unexpected download"\nexit 1\n' >"$TOP/tools/curl"
 # Whether there is a TPM is up to each case, not to this computer.
 printf '#!/bin/bash\n[ "$1" = has-tpm2 ] && [ -e "$BOX/tpm" ]\n' >"$TOP/tools/systemd-analyze"
+# Reads only the file it is given, like `visudo -cf`.
+cat >"$TOP/tools/visudo" <<'STUB'
+#!/bin/bash
+[ "$1" = -cf ] && [ -r "$2" ] || { echo "unexpected: visudo $*" >&2; exit 1; }
+[ ! -e "$BOX/visudo-fails" ] || { echo "$2: syntax error" >&2; exit 1; }
+STUB
 # Logs each call and what is installed at that moment. "fail.<command>" makes a
 # command fail.
 cat >"$TOP/tools/systemctl" <<'STUB'
@@ -1345,7 +1407,7 @@ case "$1" in
             || { echo "Failed to $1 unit: Unit face-auth.socket does not exist" >&2; exit 1; } ;;
 esac
 STUB
-chmod +x "$TOP/tools/curl" "$TOP/tools/systemd-analyze" "$TOP/tools/systemctl"
+chmod +x "$TOP/tools/curl" "$TOP/tools/systemd-analyze" "$TOP/tools/systemctl" "$TOP/tools/visudo"
 
 inside probe >"$TOP/probe.log" 2>&1 \
     || skip "cannot cover $COVERED in a user namespace: $(tail -n1 "$TOP/probe.log")"
@@ -1353,7 +1415,7 @@ inside probe >"$TOP/probe.log" 2>&1 \
 # What these scripts would change if a case escaped its namespace.
 real_system() {
     local path
-    for path in /etc/pam.d /etc/systemd/system /etc/face-auth.toml /usr/local /var/lib/face-auth \
+    for path in /etc/pam.d /etc/sudoers.d /etc/systemd/system /etc/face-auth.toml /usr/local /var/lib/face-auth \
                 /usr/libexec /usr/lib/kscreenlocker_greet /usr/lib/*/libexec \
                 /usr/lib/security /usr/lib/*/security /usr/share/dbus-1/system-services \
                 "$SOURCE/$HOST_SO" "$SOURCE/$MUSL_DIR"; do
