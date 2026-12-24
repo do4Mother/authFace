@@ -12,6 +12,7 @@ By [Peter Falkingham](https://peterfalkingham.com)
 > Includes improvements contributed via [SamVivan1/authFace](https://github.com/SamVivan1/authFace) — robust IR camera detection, distro-aware PAM configuration, and the GNOME Shell lock-screen scan indicator. See [Upstream Merges & Security Pass](#upstream-merges--security-pass).
 
 - **Face unlock for sudo, lock screen (GNOME/Sway), and `gdm-password`**
+- **`sudo` asks first** — a notification with Allow and Decline, before the camera starts. See [sudo, GDM and swaylock](#sudo-gdm-and-swaylock)
 - **Face login for Plasma Login Manager and SDDM** on Arch-family systems — see [Login managers](#login-managers-plasma-login-manager-and-sddm)
 - **Face unlock for the KDE lock screen** — see [KDE lock screen](#kde-lock-screen)
 - **Optional: KWallet opens after a face login** — read the risks in [Opening KWallet after a face login](#opening-kwallet-after-a-face-login) first
@@ -111,6 +112,8 @@ The GUI is optional and deployed separately (no GTK dependencies bundled with th
 ### Software (target system — where you deploy)
 
 - PAM with `pam_exec.so` (standard on all distros)
+- For `sudo`: a desktop that shows notifications with buttons, and
+  `/usr/bin/notify-send` (`libnotify`). Without them `sudo` asks for the password
 - For Plasma Login Manager and SDDM: an Arch-family PAM layout, where the login
   manager's file includes `system-login`
 - Only to open KWallet after a face login: a TPM 2 chip that is turned on,
@@ -245,6 +248,7 @@ sudo ./deploy.sh
 | Recog. model | Downloads from InsightFace | `w600k_mbf.onnx` (~13 MB) to `/usr/local/share/face-auth/` |
 | Config | Installs default config | `/etc/face-auth.toml` |
 | PAM | Patches PAM service files | Adds `sufficient` `pam_exec.so quiet` to `sudo`, `gdm-password`, `swaylock` |
+| sudo | Makes it ask every time | `/etc/sudoers.d/face-auth-timeout`, checked with `visudo` first. Your own version of the file is kept |
 | Login managers | Installs the PAM module and its PAM block | `/usr/local/lib/security/pam_authface.so`; `plasmalogin` and `sddm`, whichever is installed |
 | KDE lock screen | Installs a systemd socket, then the PAM file | `face-auth.socket` and `face-auth@.service` in `/etc/systemd/system`; `/etc/pam.d/kde-fingerprint`. Skipped where it is not supported or fingerprint software is installed |
 | SELinux | Compiles and loads policy | Allows `xdm_t` to mmap camera for lock-screen auth |
@@ -301,7 +305,7 @@ sudo ./uninstall.sh --kde
 sudo ./uninstall.sh --purge
 ```
 
-Restores PAM backups, removes binaries, models, config, SELinux policy, desktop entries, and icons.
+Restores PAM backups and sudo's memory of a success, removes binaries, models, config, SELinux policy, desktop entries, and icons.
 
 Login passwords stored with `face-wallet` are always deleted, for all users, with
 or without `--purge`. If that fails, the script lists the files that are left and
@@ -481,6 +485,9 @@ sudo visudo -c   # must report no errors
 Without that memory, `sudo -n` always fails for an account that needs a password.
 Scripts that run `sudo -v` once and rely on it later, such as some AUR helpers, ask
 again at each `sudo` or stop.
+
+Other `timestamp_timeout` settings, such as one for your account, can still override
+this file. To check, run `sudo true` twice in the same terminal: it should ask twice.
 
 `deploy.sh` and `uninstall.sh` leave the file alone once you have changed it.
 Otherwise the uninstaller removes it.
@@ -785,6 +792,7 @@ face-auth (static binary)
   ├─ Resolve PAM_USER via getent (refuses to guess from USER/LOGNAME)
   ├─ Refuse if PAM_RHOST names a remote host
   ├─ Load /etc/face-auth.toml + strictly-narrowing user overlay
+  ├─ For sudo: ask with a notification, and stop unless Allow is pressed
   ├─ V4L2 capture from IR camera (640×400 GREY, auto-detected /dev/videoN)
   │   └─ poll() with 5s timeout — exits cleanly if camera hangs
   ├─ Find the largest face, its eyes, nose and mouth (SCRFD)
@@ -792,14 +800,14 @@ face-auth (static binary)
   ├─ Normalize to [-1, 1]
   ├─ tract-onnx inference (MobileFaceNet, 512-d embedding)
   ├─ Cosine similarity vs stored embeddings (default threshold 0.6)
-  └─ Exit 0 (match), 1 (no match) or 2 (setup error or declined session)
+  └─ Exit 0 (match), 1 (no match) or 2 (setup error or declined)
 ```
 
 | Exit code | Meaning | `pam_exec.so` services | Login managers |
 |---|---|---|---|
 | 0 | Match | Authenticated | Authenticated |
 | 1 | The scan finished without a match | Password prompt | Rejected, try again |
-| 2 | Setup error (camera, model, config, no enrolled face), a pause after 5 failed scans, or declined remote session | Password prompt | Rejected, or the password check if the account is not known to have a password |
+| 2 | Setup error (camera, model, config, no enrolled face), a pause after 5 failed scans, a declined remote session, or a `sudo` question that was not allowed | Password prompt | Rejected, or the password check if the account is not known to have a password |
 
 ## Model
 
@@ -844,8 +852,8 @@ ls /sys/class/video4linux/*/name
 # Grant video group access (log out/in after)
 sudo usermod -aG video $USER
 
-# Debug output from a live sudo attempt
-sudo -k; RUST_LOG=face_auth_core=debug,face_auth=debug sudo true
+# Debug output from a scan. `RUST_LOG=... sudo` does not work: sudo does not pass it on
+sudo env RUST_LOG=face_auth_core=debug,face_auth=debug face-auth --verify $USER
 
 # Check PAM logs
 journalctl | grep -i "pam_exec\|face-auth\|authface"
@@ -870,6 +878,11 @@ FACE_AUTH_CAPTURE_TIMEOUT_MS=10000 sudo face-auth --verify $USER
 # GUI not launching from app menu?
 face-auth-gtk    # run from terminal to see errors
 ```
+
+### `sudo` seems to hang
+
+It is waiting for an answer to its notification, and shows nothing in the terminal
+meanwhile. Press Ctrl+C there to get the password prompt, or wait 20 seconds.
 
 ### "PAM_USER is not set"
 
@@ -1060,6 +1073,8 @@ A user config may only make matching *stricter*. To loosen it, lower
 - **The scan limit slows guessing down, it does not end it.** Five more scans are
   possible every 10 minutes, and a restart clears the count. Where other people
   often sit in view of the lock screen, they can use up the scans.
+- **The question before a `sudo` scan is against surprises, not malware.** A program
+  that already runs in your account could press Allow itself.
 - **`sufficient` bypasses the rest of the auth stack** (sudo, GDM and swaylock;
   for login managers a match skips only `system-login`). A successful match
   satisfies authentication outright; any other `auth` module below the
@@ -1092,6 +1107,7 @@ authFace/
         user.rs              # NSS lookup + username validation
         verify.rs            # Cosine similarity
     face-auth/               # PAM binary (stdin-less, requires PAM_USER)
+      src/consent.rs         # Asks before a scan for sudo
     face-enroll/             # Enrollment CLI, and face-setup, the root helper of the KDE page
     pam-authface/            # PAM module for login managers (runs face-auth)
     face-auth-gtk/           # GTK4 settings GUI
