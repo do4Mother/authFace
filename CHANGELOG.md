@@ -44,8 +44,10 @@ with a security pass over the whole tree.
   the camera starts only after Allow. Otherwise, or if nothing can be shown, `sudo`
   asks for the password. It asks every time: `deploy.sh` turns off sudo's memory of
   about 5 minutes, for passwords too. This does not stop malware that already runs in
-  the user's account. Tested automatically with a pretend `notify-send`, but not yet by
-  hand with a real `sudo`, Do Not Disturb or a fullscreen window.
+  the user's account. On Plasma 6.8.4 with a real `sudo`, Allow
+  worked and a second `sudo` in the same terminal asked again. Declining, Ctrl+C and
+  the 20-second limit were tested only with a pretend `notify-send`. Do Not Disturb
+  and fullscreen windows have not been tried.
 
 - **A head turn can be required, against flat photos.** With `liveness = "on"` in
   `/etc/face-auth.toml`, a matching face is let in only once the nose has moved like
