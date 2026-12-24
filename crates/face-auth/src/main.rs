@@ -15,6 +15,7 @@
 //! which `pam_exec` sets from the PAM handle itself.
 
 mod ask;
+mod consent;
 mod protocol;
 mod serve;
 

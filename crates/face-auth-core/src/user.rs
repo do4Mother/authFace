@@ -15,6 +15,7 @@ pub struct UserInfo {
     /// Canonical account name as NSS reports it (never a UID string).
     pub name: String,
     pub uid: u32,
+    pub gid: u32,
     pub home: PathBuf,
 }
 
@@ -50,6 +51,7 @@ fn parse_passwd_line(line: &str) -> Option<UserInfo> {
     Some(UserInfo {
         name: parts[0].to_string(),
         uid: parts[2].parse().ok()?,
+        gid: parts[3].parse().ok()?,
         home: PathBuf::from(parts[5]),
     })
 }
@@ -228,6 +230,7 @@ mod tests {
         let entry = |name: &str| UserInfo {
             name: name.to_string(),
             uid: 1000,
+            gid: 1000,
             home: PathBuf::from("/"),
         };
         assert!(check_uid_entry(entry("alice"), 1000).is_ok());
@@ -237,9 +240,9 @@ mod tests {
 
     #[test]
     fn parses_passwd_line() {
-        let info = parse_passwd_line("alice:x:1000:1000:Alice:/home/alice:/bin/bash").unwrap();
+        let info = parse_passwd_line("alice:x:1000:1001:Alice:/home/alice:/bin/bash").unwrap();
         assert_eq!(info.name, "alice");
-        assert_eq!(info.uid, 1000);
+        assert_eq!((info.uid, info.gid), (1000, 1001));
         assert_eq!(info.home, PathBuf::from("/home/alice"));
     }
 
