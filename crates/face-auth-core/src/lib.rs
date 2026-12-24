@@ -49,11 +49,60 @@ pub enum EnrollProgress {
     Captured { captured: usize, wanted: usize },
 }
 
+/// How a scan ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Outcome {
+    Match,
+    NoMatch,
+    /// The face matched, but the head did not turn enough. Only with
+    /// `liveness = "on"`.
+    NotTurned { moved: f32 },
+    /// `stop` ended it.
+    Stopped,
+}
+
+/// What a picture of a face shows.
+#[derive(Debug, Clone, Copy)]
+enum Judged {
+    Stranger,
+    /// Matches, but could still be a photo. The nose has `moved` this far.
+    Unproven { moved: f32 },
+    /// Let them in.
+    Proven,
+}
+
+/// How long a scan may last. The two differ only with `liveness = "on"`.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    usual: Duration,
+    /// While a matching face is in view that has not turned enough yet.
+    longest: Duration,
+}
+
+impl Window {
+    fn new(duration_ms: u64, liveness: Liveness) -> Self {
+        let usual = Duration::from_millis(duration_ms);
+        let longest = if liveness == Liveness::On { usual.max(TURN_LIMIT) } else { usual };
+        Self { usual, longest }
+    }
+}
+
+/// For callers that cannot measure after a match.
+fn without_measuring(liveness: Liveness) -> Liveness {
+    match liveness {
+        Liveness::Log => Liveness::Off,
+        Liveness::Off | Liveness::On => liveness,
+    }
+}
+
+/// From the start of the scan, for turning the head. The lock screen service has 15
+/// seconds in all, of which it may spend 6 waiting for the scan before this one.
+const TURN_LIMIT: Duration = Duration::from_secs(8);
+
 /// After a match, with `liveness = "log"`.
 const MEASURE_AFTER_MATCH: Duration = Duration::from_secs(5);
-/// From the start of the scan. The lock screen service has 15 seconds in all, of
-/// which it may spend 6 waiting for the scan before this one.
-const MEASURE_LIMIT: Duration = Duration::from_secs(8);
+/// From the start of the scan.
+const MEASURE_LIMIT: Duration = TURN_LIMIT;
 
 /// What the check for a solid face saw during an unlock. Times are from the start
 /// of the scan.
@@ -182,36 +231,37 @@ impl FaceAuth {
         Ok(found.map(|(embedding, _)| embedding))
     }
 
-    /// Keep capturing until a frame matches or the scan window closes.
+    /// Keep capturing until a frame matches or the scan window closes. With
+    /// `liveness = "on"` the head has to turn as well.
     pub fn authenticate_scan(
         &mut self,
         user: &str,
         duration_ms: u64,
         interval_ms: u64,
-    ) -> Result<bool> {
-        let matched = self.authenticate_scan_until(user, duration_ms, interval_ms, &|| false)?;
-        Ok(matched == Some(true))
+    ) -> Result<Outcome> {
+        self.authenticate_scan_until(user, duration_ms, interval_ms, &|| false)
     }
 
-    /// Like [`FaceAuth::authenticate_scan`], but gives up with `Ok(None)` once
-    /// `stop` returns true. The camera is closed when this returns.
+    /// Like [`FaceAuth::authenticate_scan`], but gives up once `stop` returns true. The camera is closed when this returns.
     pub fn authenticate_scan_until(
         &mut self,
         user: &str,
         duration_ms: u64,
         interval_ms: u64,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Outcome> {
         let measure = Measure { on_match: &mut || {}, stop: &|| false };
-        self.scan(user, duration_ms, interval_ms, stop, Liveness::Off, measure)
-            .map(|(matched, _)| matched)
+        let liveness = without_measuring(self.config.liveness());
+        self.scan(user, duration_ms, interval_ms, stop, liveness, measure)
+            .map(|(outcome, _)| outcome)
     }
 
     /// Like [`FaceAuth::authenticate_scan_until`], but with `liveness = "log"` it
     /// goes on after a match, to measure how the head moves.
     ///
     /// `on_match` is called first and has to let the user in, because this returns
-    /// seconds later. From then on only `stop_measuring` can end it early.
+    /// seconds later. From then on only `stop_measuring` can end it early. Otherwise
+    /// `on_match` is not called.
     pub fn authenticate_scan_measured(
         &mut self,
         user: &str,
@@ -220,7 +270,7 @@ impl FaceAuth {
         stop: &dyn Fn() -> bool,
         on_match: &mut dyn FnMut(),
         stop_measuring: &dyn Fn() -> bool,
-    ) -> Result<(Option<bool>, Option<Measurement>)> {
+    ) -> Result<(Outcome, Option<Measurement>)> {
         let measure = Measure { on_match, stop: stop_measuring };
         self.scan(user, duration_ms, interval_ms, stop, self.config.liveness(), measure)
     }
@@ -233,7 +283,7 @@ impl FaceAuth {
         stop: &dyn Fn() -> bool,
         liveness: Liveness,
         measure: Measure<'_>,
-    ) -> Result<(Option<bool>, Option<Measurement>)> {
+    ) -> Result<(Outcome, Option<Measurement>)> {
         let t0 = Instant::now();
         let store = EmbeddingStore::load(user, &self.config.embeddings_dir())?;
         tracing::debug!(elapsed = ?t0.elapsed(), "store loaded");
@@ -261,8 +311,9 @@ impl FaceAuth {
             };
             Ok(Some((verify_embedding(&embedding, &store, threshold)?, landmarks)))
         };
+        let window = Window::new(duration_ms, liveness);
         scan_and_measure(
-            attempt, duration_ms, interval_ms, stop, liveness, measure, &mut capture, &mut look,
+            attempt, window, interval_ms, stop, liveness, measure, &mut capture, &mut look,
         )
     }
 
@@ -393,10 +444,10 @@ fn pause(duration: Duration, stop: &dyn Fn() -> bool) {
 /// The verdict once the scan window closes without a match. A camera that
 /// failed and never delivered a frame has not rejected anyone, so that is an
 /// error rather than "no match".
-fn close_window(frames_captured: usize, last_error: Option<anyhow::Error>) -> Result<bool> {
+fn close_window(frames_captured: usize, last_error: Option<anyhow::Error>) -> Result<Outcome> {
     match last_error {
         Some(e) if frames_captured == 0 => Err(e),
-        _ => Ok(false),
+        _ => Ok(Outcome::NoMatch),
     }
 }
 
@@ -459,33 +510,42 @@ type Look<'a> = &'a mut dyn FnMut(&IrFrame) -> Result<Option<(bool, Landmarks)>>
 #[allow(clippy::too_many_arguments)]
 fn scan_and_measure(
     attempt: Attempt<'_>,
-    duration_ms: u64,
+    window: Window,
     interval_ms: u64,
     stop: &dyn Fn() -> bool,
     liveness: Liveness,
     measure: Measure<'_>,
     capture: Capture<'_>,
     look: Look<'_>,
-) -> Result<(Option<bool>, Option<Measurement>)> {
+) -> Result<(Outcome, Option<Measurement>)> {
     let start = Instant::now();
     let movement = RefCell::new(Movement::default());
     let pictures = Cell::new(0);
     let mut judge = |frame: &IrFrame| {
         let found = look(frame)?;
         let mut movement = movement.borrow_mut();
-        match found {
-            Some((true, landmarks)) => {
-                movement.matched(&landmarks, start.elapsed());
-                pictures.set(pictures.get() + 1);
-            }
-            _ => movement.interrupted(),
+        let Some((matched, landmarks)) = found else {
+            movement.interrupted();
+            return Ok(None);
+        };
+        if !matched {
+            movement.interrupted();
+            return Ok(Some(Judged::Stranger));
         }
-        Ok(found.map(|(matched, _)| matched))
+        movement.matched(&landmarks, start.elapsed());
+        pictures.set(pictures.get() + 1);
+        Ok(Some(if liveness != Liveness::On || movement.passed_after().is_some() {
+            Judged::Proven
+        } else {
+            Judged::Unproven { moved: movement.moved() }
+        }))
     };
-    let next = &mut || capture(stop);
-    let matched = scan_pictures(attempt, duration_ms, interval_ms, stop, next, &mut judge)?;
-    if matched != Some(true) || liveness != Liveness::Log {
-        return Ok((matched, None));
+    // A camera that goes silent must not hold up the end of a scan with the check on.
+    let late = || liveness == Liveness::On && start.elapsed() >= window.longest;
+    let next = &mut || capture(&|| stop() || late());
+    let outcome = scan_pictures(attempt, window, interval_ms, stop, next, &mut judge)?;
+    if outcome != Outcome::Match || liveness != Liveness::Log {
+        return Ok((outcome, None));
     }
 
     (measure.on_match)();
@@ -508,7 +568,7 @@ fn scan_and_measure(
         watched: start.elapsed(),
         ended,
     };
-    Ok((matched, Some(measurement)))
+    Ok((outcome, Some(measurement)))
 }
 
 /// Show `judge` more pictures after the decision. Its answers are dropped, because
@@ -517,7 +577,7 @@ fn keep_measuring(
     until: Instant,
     stop: &dyn Fn() -> bool,
     capture: Capture<'_>,
-    judge: &mut dyn FnMut(&IrFrame) -> Result<Option<bool>>,
+    judge: &mut dyn FnMut(&IrFrame) -> Result<Option<Judged>>,
 ) -> Ended {
     let time_up = || Instant::now() >= until;
     let mut errors = 0;
@@ -545,20 +605,22 @@ fn keep_measuring(
     }
 }
 
-/// Judge pictures from `capture` until one matches or the window closes.
+/// Judge pictures from `capture` until one is proven or the window closes.
 ///
-/// `judge` says whether the face in a picture matches, or `None` without a face.
-/// Every one of its answers is counted before it is acted on.
+/// `judge` says what the face in a picture shows, or `None` without a face. Every
+/// one of its answers is counted before it is acted on.
 fn scan_pictures(
     mut attempt: Attempt<'_>,
-    duration_ms: u64,
+    window: Window,
     interval_ms: u64,
     stop: &dyn Fn() -> bool,
     capture: &mut dyn FnMut() -> Result<IrFrame>,
-    judge: &mut dyn FnMut(&IrFrame) -> Result<Option<bool>>,
-) -> Result<Option<bool>> {
+    judge: &mut dyn FnMut(&IrFrame) -> Result<Option<Judged>>,
+) -> Result<Outcome> {
     let t0 = Instant::now();
-    let deadline = Instant::now() + Duration::from_millis(duration_ms);
+    let mut deadline = t0 + window.usual;
+    // When a face first matched without being let in, and how far its nose has moved.
+    let mut unproven: Option<(Instant, f32)> = None;
     let mut frame_num: usize = 0;
     let mut consecutive_errors = 0u32;
     let mut frames_captured: usize = 0;
@@ -572,10 +634,20 @@ fn scan_pictures(
     };
 
     loop {
+        // Before anything that ends the scan, or cancelling would avoid the count.
+        if let Some((since, _)) = unproven {
+            attempt
+                .unproven(since.elapsed(), limit::now)
+                .map_err(|e| e.context("cannot count a failed scan"))?;
+        }
         if stop() {
-            return Ok(None);
+            return Ok(Outcome::Stopped);
         }
         if Instant::now() >= deadline {
+            if let Some((_, moved)) = unproven {
+                tracing::debug!(frames = frame_num, moved, "the head did not turn enough");
+                return Ok(Outcome::NotTurned { moved });
+            }
             // If nothing ever reached the detector, say why: "no match" and
             // "the illuminator never fired" need very different fixes.
             match last_reject {
@@ -585,7 +657,7 @@ fn scan_pictures(
                 ),
                 None => tracing::debug!(frames = frame_num, "scan window elapsed without a match"),
             }
-            return close_window(frames_captured, last_error).map(Some);
+            return close_window(frames_captured, last_error);
         }
 
         frame_num += 1;
@@ -598,7 +670,7 @@ fn scan_pictures(
             Err(e) => {
                 // Not a camera error: `stop` ends the wait for a frame.
                 if stop() {
-                    return Ok(None);
+                    continue;
                 }
                 consecutive_errors += 1;
                 tracing::warn!(frame = frame_num, error = %e, "capture failed");
@@ -619,18 +691,25 @@ fn scan_pictures(
             continue;
         }
 
-        let Some(matched) = judge(&frame)? else {
-            nap(deadline);
-            continue;
-        };
-        match attempt.judged(matched, limit::now) {
-            Ok(()) => {}
-            Err(e) if matched => tracing::warn!("cannot clear the failed scans: {e:#}"),
-            Err(e) => return Err(e.context("cannot count a failed scan")),
-        }
-        if matched {
-            tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
-            return Ok(Some(true));
+        let judged = judge(&frame)?;
+        deadline = t0 + window.usual;
+        match judged {
+            None => {}
+            Some(Judged::Unproven { moved }) => {
+                deadline = t0 + window.longest;
+                let since = unproven.map_or_else(Instant::now, |(since, _)| since);
+                unproven = Some((since, moved));
+            }
+            Some(Judged::Stranger) => attempt
+                .judged(false, limit::now)
+                .map_err(|e| e.context("cannot count a failed scan"))?,
+            Some(Judged::Proven) => {
+                if let Err(e) = attempt.judged(true, limit::now) {
+                    tracing::warn!("cannot clear the failed scans: {e:#}");
+                }
+                tracing::debug!(frame = frame_num, elapsed = ?t0.elapsed(), "match");
+                return Ok(Outcome::Match);
+            }
         }
 
         nap(deadline);
@@ -648,6 +727,11 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
+    /// Without extra time for a face that has not turned yet.
+    fn window(ms: u64) -> Window {
+        Window::new(ms, Liveness::Off)
+    }
+
     /// A picture that is good enough to look for a face in.
     fn picture() -> Result<IrFrame> {
         let data = (0..64 * 64).map(|i| (i % 64) as u16 * 1000).collect();
@@ -662,11 +746,11 @@ mod tests {
         for n in 1..=limit::MAX_FAILURES {
             let attempt = Attempt::start(Some(&limit), limit::now).unwrap();
             let seen = std::cell::Cell::new(false);
-            let result = scan_pictures(attempt, 5000, 1, &|| seen.get(), &mut picture, &mut |_| {
+            let result = scan_pictures(attempt, window(5000), 1, &|| seen.get(), &mut picture, &mut |_| {
                 seen.set(true);
-                Ok(Some(false))
+                Ok(Some(Judged::Stranger))
             });
-            assert_eq!(result.unwrap(), None, "scan {n}");
+            assert_eq!(result.unwrap(), Outcome::Stopped, "scan {n}");
         }
         let error = Attempt::start(Some(&limit), limit::now).err().unwrap();
         assert!(matches!(error.downcast_ref(), Some(FaceAuthError::Paused { .. })), "{error}");
@@ -679,8 +763,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let limit = ScanLimit::new(&dir, "anna").unwrap();
         let attempt = Attempt::start(Some(&limit), limit::now).unwrap();
-        let result = scan_pictures(attempt, 20, 1, &|| false, &mut picture, &mut |_| Ok(None));
-        assert_eq!(result.unwrap(), Some(false));
+        let result = scan_pictures(attempt, window(20), 1, &|| false, &mut picture, &mut |_| Ok(None));
+        assert_eq!(result.unwrap(), Outcome::NoMatch);
         assert_eq!(limit.failed(limit::now).unwrap(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -693,9 +777,9 @@ mod tests {
         let attempt = Attempt::start(Some(&limit), limit::now).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         // The next picture would match.
-        let mut answers = [Ok(Some(false)), Ok(Some(true))].into_iter();
+        let mut answers = [Ok(Some(Judged::Stranger)), Ok(Some(Judged::Proven))].into_iter();
         let result =
-            scan_pictures(attempt, 5000, 1, &|| false, &mut picture, &mut |_| answers.next().unwrap());
+            scan_pictures(attempt, window(5000), 1, &|| false, &mut picture, &mut |_| answers.next().unwrap());
         assert!(result.is_err());
     }
 
@@ -744,34 +828,228 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
-    /// Runs a scan of a head that turns once `turning` is over, with a face that
-    /// matches unless `stranger` says otherwise for that picture.
+    /// Runs a scan of what `head` says for each picture, counted from 1: whether the
+    /// face matches and how far the nose has moved in pixels, or `None` without one.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_pictures_of(
+        liveness: Liveness,
+        window: Window,
+        limit: Option<&ScanLimit>,
+        stop: &dyn Fn() -> bool,
+        on_match: &mut dyn FnMut(),
+        stop_measuring: &dyn Fn() -> bool,
+        capture: Capture<'_>,
+        head: &dyn Fn(u32) -> Option<(bool, f32)>,
+    ) -> (Outcome, Option<Measurement>, u32) {
+        let mut pictures = 0;
+        let (outcome, measured) = scan_and_measure(
+            Attempt::start(limit, limit::now).unwrap(),
+            window,
+            0,
+            stop,
+            liveness,
+            Measure { on_match, stop: stop_measuring },
+            capture,
+            &mut |_| {
+                pictures += 1;
+                Ok(head(pictures).map(|(matched, moved)| {
+                    let mut face = align::TEMPLATE;
+                    face[2][0] += moved;
+                    (matched, face)
+                }))
+            },
+        )
+        .unwrap();
+        (outcome, measured, pictures)
+    }
+
+    /// Runs a scan of a head that turns, with a face that matches unless `stranger`
+    /// says otherwise for that picture.
     fn scan_of_a_head(
         liveness: Liveness,
         stop: &dyn Fn() -> bool,
         on_match: &mut dyn FnMut(),
         stop_measuring: &dyn Fn() -> bool,
         stranger: &dyn Fn(u32) -> bool,
-    ) -> (Option<bool>, Option<Measurement>, u32) {
-        let mut pictures = 0;
-        let measure = Measure { on_match, stop: stop_measuring };
-        let (matched, measured) = scan_and_measure(
-            Attempt::start(None, limit::now).unwrap(),
-            200,
-            0,
-            stop,
-            liveness,
-            measure,
-            &mut |_| picture(),
-            &mut |_| {
-                pictures += 1;
-                let mut face = align::TEMPLATE;
-                face[2][0] += pictures as f32 * 0.5;
-                Ok(Some((!stranger(pictures), face)))
-            },
-        )
-        .unwrap();
-        (matched, measured, pictures)
+    ) -> (Outcome, Option<Measurement>, u32) {
+        let head = |n| Some((!stranger(n), turning(n)));
+        let capture = &mut |_: &dyn Fn() -> bool| picture();
+        scan_pictures_of(liveness, window(200), None, stop, on_match, stop_measuring, capture, &head)
+    }
+
+    fn turning(picture: u32) -> f32 {
+        picture as f32 * 0.5
+    }
+
+    fn still(_: u32) -> Option<(bool, f32)> {
+        Some((true, 0.0))
+    }
+
+    /// A scan with the check on, that may last 200 ms, or 400 while a face matches.
+    fn scan_with_check(
+        limit: Option<&ScanLimit>,
+        head: &dyn Fn(u32) -> Option<(bool, f32)>,
+    ) -> (Outcome, u32) {
+        let window =
+            Window { usual: Duration::from_millis(200), longest: Duration::from_millis(400) };
+        // Like a camera, or the measurement would get thousands of pictures.
+        let capture = &mut |_: &dyn Fn() -> bool| {
+            std::thread::sleep(Duration::from_millis(2));
+            picture()
+        };
+        let told = &mut || panic!("nobody waits for a measurement");
+        let (outcome, measured, pictures) =
+            scan_pictures_of(Liveness::On, window, limit, &|| false, told, &|| false, capture, head);
+        assert_eq!(measured, None);
+        (outcome, pictures)
+    }
+
+    /// With one failed scan on record.
+    fn one_failure(tag: &str) -> (std::path::PathBuf, ScanLimit) {
+        let dir = std::env::temp_dir().join(format!("authface-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let limit = ScanLimit::new(&dir, "anna").unwrap();
+        limit.failed(limit::now).unwrap();
+        (dir, limit)
+    }
+
+    /// One picture, and then nothing until the capture is told to stop.
+    fn one_picture_then_silence() -> impl FnMut(&dyn Fn() -> bool) -> Result<IrFrame> {
+        let mut sent = false;
+        move |stop| {
+            if !std::mem::replace(&mut sent, true) {
+                return picture();
+            }
+            let start = Instant::now();
+            while !stop() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::bail!("stopped")
+        }
+    }
+
+    #[test]
+    fn windows() {
+        let times = |ms, liveness| {
+            let w = Window::new(ms, liveness);
+            (w.usual.as_millis(), w.longest.as_millis())
+        };
+        assert_eq!(times(5000, Liveness::On), (5000, 8000));
+        assert_eq!(times(10_000, Liveness::On), (10_000, 10_000));
+        assert_eq!(times(5000, Liveness::Off), (5000, 5000));
+        assert_eq!(times(5000, Liveness::Log), (5000, 5000));
+    }
+
+    /// `sudo` and login end here.
+    #[test]
+    fn only_measuring_is_left_out() {
+        assert_eq!(without_measuring(Liveness::On), Liveness::On);
+        assert_eq!(without_measuring(Liveness::Log), Liveness::Off);
+        assert_eq!(without_measuring(Liveness::Off), Liveness::Off);
+    }
+
+    #[test]
+    fn on_lets_in_a_turning_head() {
+        let (outcome, pictures) = scan_with_check(None, &|n| Some((true, turning(n))));
+        assert_eq!(outcome, Outcome::Match);
+        assert!(pictures > 1, "{pictures}");
+    }
+
+    #[test]
+    fn on_refuses_a_still_face() {
+        let start = Instant::now();
+        let (outcome, _) = scan_with_check(None, &still);
+        assert!(matches!(outcome, Outcome::NotTurned { moved } if moved < 0.01), "{outcome:?}");
+        let took = start.elapsed().as_millis();
+        assert!((400..1000).contains(&took), "{took}");
+    }
+
+    #[test]
+    fn on_refuses_a_stranger_who_turns() {
+        let start = Instant::now();
+        let (outcome, _) = scan_with_check(None, &|n| Some((false, turning(n))));
+        assert_eq!(outcome, Outcome::NoMatch);
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn on_does_not_mix_a_photo_with_another_head() {
+        let (outcome, _) = scan_with_check(None, &|n| Some((n <= 5, if n <= 5 { 0.0 } else { turning(n) })));
+        assert!(matches!(outcome, Outcome::NotTurned { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn on_survives_a_lost_face() {
+        let (outcome, _) = scan_with_check(None, &|n| (n != 3).then(|| (true, turning(n))));
+        assert_eq!(outcome, Outcome::Match);
+    }
+
+    #[test]
+    fn on_ends_soon_after_the_face_is_gone() {
+        let start = Instant::now();
+        let there = || start.elapsed() < Duration::from_millis(150);
+        let (outcome, _) = scan_with_check(None, &|_| there().then_some((true, 0.0)));
+        assert!(matches!(outcome, Outcome::NotTurned { .. }), "{outcome:?}");
+        assert!(start.elapsed() < Duration::from_millis(350), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn on_ends_with_a_silent_camera() {
+        let start = Instant::now();
+        let window =
+            Window { usual: Duration::from_millis(200), longest: Duration::from_millis(400) };
+        let camera = &mut one_picture_then_silence();
+        let (outcome, _, _) = scan_pictures_of(
+            Liveness::On, window, None, &|| false, &mut || {}, &|| false, camera, &still,
+        );
+        assert!(matches!(outcome, Outcome::NotTurned { .. }), "{outcome:?}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_photo_does_not_clear_the_count() {
+        let (dir, limit) = one_failure("photo");
+        scan_with_check(Some(&limit), &still);
+        assert_eq!(limit.failed(limit::now).unwrap(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_turned_head_clears_the_count() {
+        let (dir, limit) = one_failure("turned");
+        scan_with_check(Some(&limit), &|n| Some((true, turning(n))));
+        assert_eq!(limit.failed(limit::now).unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Even if nothing is seen any more when the scan is cancelled.
+    #[test]
+    fn a_photo_that_is_taken_away_counts() {
+        let (dir, limit) = one_failure("away");
+        let start = Instant::now();
+        let stop = || start.elapsed() >= Duration::from_millis(3200);
+        let window = Window::new(5000, Liveness::On);
+        let camera = &mut one_picture_then_silence();
+        let (outcome, _, _) = scan_pictures_of(
+            Liveness::On, window, Some(&limit), &stop, &mut || {}, &|| false, camera, &still,
+        );
+        assert_eq!(outcome, Outcome::Stopped);
+        assert_eq!(limit.failed(limit::now).unwrap(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn off_and_log_clear_at_the_first_match() {
+        for liveness in [Liveness::Off, Liveness::Log] {
+            let (dir, limit) = one_failure("first");
+            let capture = &mut |_: &dyn Fn() -> bool| picture();
+            let (outcome, _, pictures) = scan_pictures_of(
+                liveness, window(200), Some(&limit), &|| false, &mut || {}, &|| true, capture, &still,
+            );
+            assert_eq!((outcome, pictures), (Outcome::Match, 1), "{liveness:?}");
+            assert_eq!(limit.failed(limit::now).unwrap(), 1, "{liveness:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
@@ -779,7 +1057,7 @@ mod tests {
         let mut told = false;
         let (matched, measured, pictures) =
             scan_of_a_head(Liveness::Off, &|| false, &mut || told = true, &|| false, &|_| false);
-        assert_eq!((matched, measured, pictures, told), (Some(true), None, 1, false));
+        assert_eq!((matched, measured, pictures, told), (Outcome::Match, None, 1, false));
     }
 
     #[test]
@@ -793,7 +1071,7 @@ mod tests {
             &|| false,
             &|n| n < 3,
         );
-        assert_eq!((matched, told.get()), (Some(true), 1));
+        assert_eq!((matched, told.get()), (Outcome::Match, 1));
         let measured = measured.unwrap();
         assert!(measured.passed_after.is_some(), "{measured:?}");
         assert_eq!(measured.ended, Ended::Passed);
@@ -821,7 +1099,7 @@ mod tests {
         let mut told = false;
         let (matched, measured, _) =
             scan_of_a_head(Liveness::Log, &|| false, &mut || told = true, &|| false, &|_| true);
-        assert_eq!((matched, measured, told), (Some(false), None, false));
+        assert_eq!((matched, measured, told), (Outcome::NoMatch, None, false));
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
@@ -980,17 +1258,17 @@ mod tests {
     #[test]
     fn window_with_frames_and_a_later_error_is_no_match() {
         let result = close_window(4, Some(anyhow::anyhow!("short frame")));
-        assert!(!result.unwrap());
+        assert_eq!(result.unwrap(), Outcome::NoMatch);
     }
 
     #[test]
     fn window_with_frames_and_no_error_is_no_match() {
-        assert!(!close_window(4, None).unwrap());
+        assert_eq!(close_window(4, None).unwrap(), Outcome::NoMatch);
     }
 
     #[test]
     fn window_with_no_capture_attempt_is_no_match() {
-        assert!(!close_window(0, None).unwrap());
+        assert_eq!(close_window(0, None).unwrap(), Outcome::NoMatch);
     }
 
     #[test]

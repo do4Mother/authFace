@@ -18,7 +18,7 @@ mod ask;
 mod protocol;
 mod serve;
 
-use face_auth_core::{user, FaceAuth, FaceAuthConfig};
+use face_auth_core::{user, FaceAuth, FaceAuthConfig, Outcome};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -140,11 +140,11 @@ fn run_verify(name: &str) -> ! {
         }
     };
     match auth.authenticate_scan(&info.name, window, interval) {
-        Ok(true) => {
+        Ok(Outcome::Match) => {
             println!("match");
             std::process::exit(0);
         }
-        Ok(false) => {
+        Ok(Outcome::NoMatch | Outcome::NotTurned { .. } | Outcome::Stopped) => {
             println!("no match");
             std::process::exit(1);
         }
@@ -233,11 +233,11 @@ fn main() {
     tracing::debug!(total = ?t0.elapsed(), "scan finished");
 
     match result {
-        Ok(true) => {
+        Ok(Outcome::Match) => {
             write_status(&info, STATUS_OK);
             std::process::exit(0);
         }
-        Ok(false) => {
+        Ok(Outcome::NoMatch | Outcome::NotTurned { .. } | Outcome::Stopped) => {
             write_status(&info, STATUS_FAIL);
             fail_auth(&format!("face not recognised for '{}'", info.name));
         }

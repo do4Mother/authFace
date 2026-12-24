@@ -14,7 +14,7 @@ use face_auth_core::guided::{Failure, Next, Screen, TIME_LIMIT};
 use face_auth_core::limit;
 use face_auth_core::storage::EmbeddingStore;
 use face_auth_core::user::{self, UserInfo};
-use face_auth_core::{FaceAuth, FaceAuthConfig};
+use face_auth_core::{FaceAuth, FaceAuthConfig, Outcome};
 use page::Page;
 use std::io::{BufReader, Write};
 use std::path::Path;
@@ -109,11 +109,11 @@ fn session<W: Write>(word: &str, user: &UserInfo, page: &mut Page<W>) -> Result<
     let (window, pause) = (config.scan_duration_ms(), config.scan_interval_ms());
     let mut auth = FaceAuth::for_setup(config)?;
     if word == "test" {
-        let matched = auth.authenticate_scan_until(&user.name, window, pause, &|| page.gone())?;
-        return Ok(match matched {
-            Some(true) => "match",
-            Some(false) => "no-match",
-            None => page.why_gone(),
+        let outcome = auth.authenticate_scan_until(&user.name, window, pause, &|| page.gone())?;
+        return Ok(match outcome {
+            Outcome::Match => "match",
+            Outcome::NoMatch | Outcome::NotTurned { .. } => "no-match",
+            Outcome::Stopped => page.why_gone(),
         });
     }
     Ok(match auth.register(&user.name, word == "add", page)? {

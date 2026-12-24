@@ -8,7 +8,7 @@ use crate::protocol::Verdict;
 use face_auth_core::handover::Handover;
 use face_auth_core::limit::LIMIT_DIR;
 use face_auth_core::liveness::PASS_MARK;
-use face_auth_core::{user, Ended, FaceAuth, FaceAuthConfig, Measurement};
+use face_auth_core::{user, Ended, FaceAuth, FaceAuthConfig, Measurement, Outcome};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::Shutdown;
@@ -31,9 +31,8 @@ const LOCK_RETRY: Duration = Duration::from_millis(100);
 
 static TERMINATED: AtomicBool = AtomicBool::new(false);
 
-/// How a scan ended: matched or not, `None` if it was stopped, or the reason
-/// why no face was judged.
-type ScanResult = Result<Option<bool>, String>;
+/// How a scan ended, or the reason why no face was judged.
+type ScanResult = Result<Outcome, String>;
 
 /// Serves the connection on standard input and returns the exit code.
 pub fn run() -> i32 {
@@ -235,7 +234,7 @@ fn tell(
     let mut told = false;
     let result = scan(&mut || {
         send(Verdict::Match);
-        log(name, &Ok(Some(true)));
+        log(name, &Ok(Outcome::Match));
         told = true;
     });
     if !told {
@@ -259,7 +258,7 @@ fn scan(name: &str, stop: &dyn Fn() -> bool, on_match: &mut dyn FnMut()) -> Scan
     handover.clear();
     let lock = lock?;
     let Some(_lock) = lock else {
-        return Ok(None);
+        return Ok(Outcome::Stopped);
     };
     let config = FaceAuthConfig::load_for_auth(name).map_err(|e| format!("config error: {e:#}"))?;
     let (window, interval) = (config.scan_duration_ms(), config.scan_interval_ms());
@@ -270,13 +269,13 @@ fn scan(name: &str, stop: &dyn Fn() -> bool, on_match: &mut dyn FnMut()) -> Scan
         on_match();
         answered = asked.elapsed();
     };
-    let (matched, measured) = auth
+    let (outcome, measured) = auth
         .authenticate_scan_measured(name, window, interval, stop, &mut on_match, &terminated)
         .map_err(|e| format!("{e:#}"))?;
     if let Some(measured) = measured {
         let _ = writeln!(io::stderr(), "{}", measurement_line(name, answered, &measured));
     }
-    Ok(matched)
+    Ok(outcome)
 }
 
 /// Numbers only. See `liveness` in the configuration.
@@ -332,9 +331,9 @@ fn lock(path: &Path, patience: Duration, stop: &dyn Fn() -> bool) -> Result<Opti
 
 fn verdict(result: &ScanResult) -> Verdict {
     match result {
-        Ok(Some(true)) => Verdict::Match,
-        Ok(Some(false)) => Verdict::NoMatch,
-        Ok(None) | Err(_) => Verdict::NoVerdict,
+        Ok(Outcome::Match) => Verdict::Match,
+        Ok(Outcome::NoMatch | Outcome::NotTurned { .. }) => Verdict::NoMatch,
+        Ok(Outcome::Stopped) | Err(_) => Verdict::NoVerdict,
     }
 }
 
@@ -346,9 +345,13 @@ fn log(user: &str, result: &ScanResult) {
 
 fn journal_line(user: &str, result: &ScanResult) -> String {
     match result {
-        Ok(Some(true)) => format!("face match for user {user}"),
-        Ok(Some(false)) => format!("no face match for user {user}"),
-        Ok(None) => format!("scan for user {user} stopped"),
+        Ok(Outcome::Match) => format!("face match for user {user}"),
+        Ok(Outcome::NoMatch) => format!("no face match for user {user}"),
+        Ok(Outcome::NotTurned { moved }) => format!(
+            "no face match for user {user}: the face matched, but the head did not turn enough \
+             (nose moved {moved:.2} of {PASS_MARK:.2})"
+        ),
+        Ok(Outcome::Stopped) => format!("scan for user {user} stopped"),
         Err(reason) => {
             // Configuration errors span several lines.
             let reason = reason.replace(char::is_control, " ");
@@ -507,9 +510,14 @@ mod tests {
     #[test]
     fn journal_lines() {
         let line = |result| journal_line("alice", &result);
-        assert_eq!(line(Ok(Some(true))), "face match for user alice");
-        assert_eq!(line(Ok(Some(false))), "no face match for user alice");
-        assert_eq!(line(Ok(None)), "scan for user alice stopped");
+        assert_eq!(line(Ok(Outcome::Match)), "face match for user alice");
+        assert_eq!(line(Ok(Outcome::NoMatch)), "no face match for user alice");
+        assert_eq!(
+            line(Ok(Outcome::NotTurned { moved: 0.091 })),
+            "no face match for user alice: the face matched, but the head did not turn enough \
+             (nose moved 0.09 of 0.18)"
+        );
+        assert_eq!(line(Ok(Outcome::Stopped)), "scan for user alice stopped");
         assert_eq!(
             line(Err("bad config\n  line 1".to_string())),
             "no face verdict for user alice: bad config   line 1"
@@ -548,20 +556,21 @@ mod tests {
         let result = tell("alice", &mut |v| sent.borrow_mut().push(v), &mut |on_match| {
             on_match();
             assert_eq!(*sent.borrow(), [Verdict::Match]);
-            Ok(Some(true))
+            Ok(Outcome::Match)
         });
         assert_eq!(result, Verdict::Match);
         sent.borrow_mut().clear();
-        let result = tell("alice", &mut |v| sent.borrow_mut().push(v), &mut |_| Ok(Some(false)));
+        let result = tell("alice", &mut |v| sent.borrow_mut().push(v), &mut |_| Ok(Outcome::NoMatch));
         assert_eq!(result, Verdict::NoMatch);
         assert!(sent.borrow().is_empty());
     }
 
     #[test]
     fn only_a_match_is_a_match() {
-        assert_eq!(verdict(&Ok(Some(true))), Verdict::Match);
-        assert_eq!(verdict(&Ok(Some(false))), Verdict::NoMatch);
-        assert_eq!(verdict(&Ok(None)), Verdict::NoVerdict);
+        assert_eq!(verdict(&Ok(Outcome::Match)), Verdict::Match);
+        assert_eq!(verdict(&Ok(Outcome::NoMatch)), Verdict::NoMatch);
+        assert_eq!(verdict(&Ok(Outcome::NotTurned { moved: 0.17 })), Verdict::NoMatch);
+        assert_eq!(verdict(&Ok(Outcome::Stopped)), Verdict::NoVerdict);
         assert_eq!(verdict(&Err(String::new())), Verdict::NoVerdict);
     }
 }
