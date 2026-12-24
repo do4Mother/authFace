@@ -7,6 +7,8 @@
 //! With `--ask` it is the lock screen's side of that socket: see `ask.rs`. It
 //! exits as in PAM mode, but takes no user or socket from its environment.
 //!
+//! In PAM mode, `sudo` first asks the user whether to scan: see `consent.rs`.
+//!
 //! In PAM mode, exit 0 authenticates the user. Exit 1 means a completed scan did
 //! not match; exit 2 means a setup error or a declined session, so no verdict on
 //! the face was reached. `pam_exec` treats both as failure and falls through to
@@ -224,6 +226,16 @@ fn main() {
         Ok(a) => a,
         Err(e) => fail_setup(&format!("init error: {e:#}")),
     };
+
+    // The camera is still closed here, and stays so without a yes.
+    if consent::needed(env::var("PAM_SERVICE").ok().as_deref()) {
+        if let Err(e) = auth.check_registered(&info.name) {
+            fail_setup(&format!("face authentication error: {e:#}"));
+        }
+        if let Err(reason) = consent::ask(&info) {
+            decline(&format!("not scanning for sudo: {reason}"));
+        }
+    }
 
     tracing::debug!(
         user = %info.name,

@@ -172,6 +172,11 @@ impl FaceAuth {
         Ok(Self { limit: Some(limit), handover, ..Self::new(config)? })
     }
 
+    /// Fails as a scan would if `user` has no usable saved face, but without the camera.
+    pub fn check_registered(&self, user: &str) -> Result<()> {
+        EmbeddingStore::load(user, &self.config.embeddings_dir()).map(drop)
+    }
+
     /// For registering and testing a face from the settings. Failed scans are not
     /// counted, and the camera is taken from a measurement that is still running.
     pub fn for_setup(config: FaceAuthConfig) -> Result<Self> {
