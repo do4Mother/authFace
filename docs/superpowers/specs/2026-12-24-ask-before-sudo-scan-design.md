@@ -55,6 +55,11 @@ passwords as well as faces.
   session bus.
 - Only the exact answer for Allow allows. Any other output, error or exit does not.
 - `face-auth` enforces the 20 seconds itself and closes the notification.
+- `sudo` blocks SIGINT while it checks who is there. `notify-send` must not inherit
+  that, or it cannot take its notification back. Ctrl+C is noticed because it stays
+  pending in `sudo`; it ends the question, also if Allow comes right after it.
+- It asks only if a Wayland or X11 desktop is listening. A text console has a session
+  bus too, and `notify-send` would wait there for the whole 20 seconds.
 - The command comes from the command line of the `sudo` process that started the
   check. Control characters are removed, markup is escaped, and a long command is
   shortened with a visible mark. If it cannot be read, the notification says so.

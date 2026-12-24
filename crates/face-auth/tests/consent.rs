@@ -6,6 +6,7 @@
 use face_auth_core::storage::EmbeddingStore;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,25 +28,37 @@ if [ -e "$dir/desktop" ]; then
     mkdir -p /run/user/0
     touch /run/user/0/bus
 fi
+if [ -e "$dir/screen" ]; then
+    systemd-socket-activate -l /run/user/0/wayland-0 true 2>/dev/null &
+    until [ -S /run/user/0/wayland-0 ]; do sleep 0.02; done
+fi
 mount --bind "$dir/notify-send" /usr/bin/notify-send
 mount --bind "$dir/config" /etc/face-auth.toml
 status=0
 "$2" || status=$?
 cp /run/face-auth/root.failures "$dir/after"
+kill %1 2>/dev/null || true
 exit "$status"
 "#;
+
+/// Ctrl+C in the terminal of `sudo`, which blocks it for now.
+const CTRL_C_THEN_ALLOW: &str =
+    "kill -INT $(sed -n 's/^PPid:[[:space:]]*//p' /proc/$PPID/status); echo allow";
 
 struct Case {
     service: Option<&'static str>,
     /// What the pretend `notify-send` does after noting that it was called.
     answer: &'static str,
+    /// A session bus, as every login has.
     desktop: bool,
+    /// A desktop that is running.
+    screen: bool,
     face: bool,
     failures: u32,
 }
 
 const ALLOWED: Case =
-    Case { service: Some("sudo"), answer: "echo allow", desktop: true, face: true, failures: 1 };
+    Case { service: Some("sudo"), answer: "echo allow", desktop: true, screen: true, face: true, failures: 1 };
 
 struct Seen {
     code: Option<i32>,
@@ -58,7 +71,7 @@ struct Seen {
 
 /// `None` where this cannot be tried.
 fn run(name: &str, case: Case) -> Option<Seen> {
-    let namespaces = Command::new("unshare").args(["-rm", "true"]).output();
+    let namespaces = Command::new("unshare").args(["-rmn", "true"]).output();
     if !namespaces.is_ok_and(|output| output.status.success()) {
         eprintln!("skipped: unprivileged user namespaces are not available");
         return None;
@@ -83,13 +96,17 @@ fn run(name: &str, case: Case) -> Option<Seen> {
     if case.desktop {
         fs::write(dir.join("desktop"), "").unwrap();
     }
+    if case.screen {
+        fs::write(dir.join("screen"), "").unwrap();
+    }
     if case.face {
         EmbeddingStore { embeddings: vec![vec![0.1; 512]] }.save("root", &store).unwrap();
     }
 
     let mut command = Command::new("unshare");
     command
-        .args(["-rm", "bash", "-c", SCRIPT, "the-parent"])
+        // Without the sockets of the desktop that these tests may run in.
+        .args(["-rmn", "bash", "-c", SCRIPT, "the-parent"])
         .arg(&dir)
         .arg(env!("CARGO_BIN_EXE_face-auth"))
         .env("PAM_USER", "root")
@@ -98,6 +115,16 @@ fn run(name: &str, case: Case) -> Option<Seen> {
     if let Some(service) = case.service {
         command.env("PAM_SERVICE", service);
     }
+    // SAFETY: only makes system calls, on a set that sigemptyset initialises.
+    unsafe {
+        command.pre_exec(|| {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Ok(())
+        })
+    };
     let output = command.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let seen = Seen {
@@ -142,7 +169,17 @@ fn closing_it_does_not() {
 
 #[test]
 fn no_desktop_does_not() {
-    check("no-desktop", Case { desktop: false, ..ALLOWED }, false, false);
+    check("no-desktop", Case { desktop: false, screen: false, ..ALLOWED }, false, false);
+}
+
+#[test]
+fn a_text_console_is_not_kept_waiting() {
+    check("console", Case { screen: false, ..ALLOWED }, false, false);
+}
+
+#[test]
+fn allow_after_ctrl_c_does_not() {
+    check("ctrl-c", Case { answer: CTRL_C_THEN_ALLOW, ..ALLOWED }, true, false);
 }
 
 #[test]

@@ -9,7 +9,7 @@
 
 use face_auth_core::user::UserInfo;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{parent_id, CommandExt};
 use std::path::Path;
@@ -36,7 +36,11 @@ pub fn needed(service: Option<&str>) -> bool {
 /// Has to be called from the process that `sudo` started.
 pub fn ask(user: &UserInfo) -> Result<(), String> {
     let runtime_dir = format!("/run/user/{}", user.uid);
-    if !Path::new(&runtime_dir).join("bus").exists() {
+    // Every login has a bus. Without a desktop, notify-send would wait there for one.
+    let sockets = fs::read("/proc/net/unix").unwrap_or_default();
+    if !Path::new(&runtime_dir).join("bus").exists()
+        || !has_desktop(&String::from_utf8_lossy(&sockets), user.uid)
+    {
         return Err("the user has no desktop session to ask in".into());
     }
     let sudo = parent_id();
@@ -59,7 +63,34 @@ pub fn ask(user: &UserInfo) -> Result<(), String> {
         // Drops root's other groups as well.
         notify.gid(user.gid).uid(user.uid);
     }
-    wait(&mut notify, TIME_LIMIT, &|| parent_id() != sudo)
+    let gone = || parent_id() != sudo || interrupted(sudo);
+    wait(&mut notify, TIME_LIMIT, &gone)?;
+    // Since the last look.
+    if gone() {
+        return Err("sudo was cancelled".into());
+    }
+    Ok(())
+}
+
+/// Whether Ctrl+C was pressed. `sudo` blocks it while it checks who is there, so it
+/// stays pending and `sudo` does not end.
+fn interrupted(sudo: u32) -> bool {
+    let wanted = 1u64 << (libc::SIGINT - 1) | 1u64 << (libc::SIGQUIT - 1);
+    let status = fs::read(format!("/proc/{sudo}/status")).unwrap_or_default();
+    String::from_utf8_lossy(&status)
+        .lines()
+        .filter_map(|line| line.strip_prefix("SigPnd:").or_else(|| line.strip_prefix("ShdPnd:")))
+        .filter_map(|signals| u64::from_str_radix(signals.trim(), 16).ok())
+        .any(|signals| signals & wanted != 0)
+}
+
+/// Whether a desktop of `uid` is listening, from `/proc/net/unix`. The file of its
+/// socket is not enough, because it stays behind when a desktop crashes.
+fn has_desktop(sockets: &str, uid: u32) -> bool {
+    let wayland = format!("/run/user/{uid}/wayland-");
+    sockets.lines().filter_map(|line| line.split_whitespace().nth(7)).any(|path| {
+        path.starts_with(&wayland) || path.trim_start_matches('@').starts_with("/tmp/.X11-unix/X")
+    })
 }
 
 /// A command line from `/proc`, as one line of text.
@@ -134,6 +165,8 @@ fn body(command: Option<&str>, from: &[String]) -> String {
 /// Runs `command` until it answers, `limit` is over or `gone` returns true.
 fn wait(command: &mut Command, limit: Duration, gone: &dyn Fn() -> bool) -> Result<(), String> {
     let deadline = Instant::now() + limit;
+    // SAFETY: the closure only makes system calls and does not allocate.
+    unsafe { command.pre_exec(accept_interrupts) };
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -145,6 +178,19 @@ fn wait(command: &mut Command, limit: Duration, gone: &dyn Fn() -> bool) -> Resu
         close(&mut child);
     }
     answer
+}
+
+/// `sudo` blocks SIGINT, and a shell ignores it for what runs in the background. Both
+/// would be inherited, and `close` needs it.
+fn accept_interrupts() -> io::Result<()> {
+    // SAFETY: sigemptyset initialises the set, which is valid for both calls.
+    let result = unsafe {
+        let mut none = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut())
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 fn answer(child: &mut Child, deadline: Instant, gone: &dyn Fn() -> bool) -> Result<(), String> {
@@ -275,6 +321,62 @@ mod tests {
         command.args(["-c", "sleep 3 & echo allow"]);
         let _ = wait(&mut command, Duration::from_millis(300), &|| false);
         assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    /// As `sudo` does while it checks who is there.
+    fn block_interrupts() -> std::io::Result<()> {
+        // SAFETY: the set is initialised by sigemptyset, and nothing allocates.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGQUIT);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_question_closes_although_sudo_blocks_interrupts() {
+        let closed = std::env::temp_dir().join(format!("authface-closed-{}", std::process::id()));
+        let script = format!("trap 'touch {}; exit 0' INT; while :; do sleep 0.05; done", closed.display());
+        std::thread::spawn(move || {
+            block_interrupts().unwrap();
+            let mut command = Command::new("sh");
+            command.args(["-c", &script]);
+            assert!(wait(&mut command, Duration::from_millis(300), &|| false).is_err());
+        })
+        .join()
+        .unwrap();
+        assert!(fs::remove_file(closed).is_ok(), "killed instead of interrupted");
+    }
+
+    #[test]
+    fn a_blocked_ctrl_c_is_noticed() {
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            let mut command = Command::new("sleep");
+            command.arg("10");
+            // SAFETY: only makes system calls.
+            unsafe { command.pre_exec(block_interrupts) };
+            let mut sudo = command.spawn().unwrap();
+            assert!(!interrupted(sudo.id()));
+            // SAFETY: takes no pointers.
+            unsafe { libc::kill(sudo.id() as libc::pid_t, signal) };
+            assert!(interrupted(sudo.id()));
+            sudo.kill().unwrap();
+            sudo.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_desktop_is_one_that_listens() {
+        let line = |path: &str| format!("Num RefCount Protocol\n0: 00000002 0 00010000 0001 01 4711 {path}\n");
+        assert!(has_desktop(&line("/run/user/1000/wayland-0"), 1000));
+        assert!(has_desktop(&line("/tmp/.X11-unix/X0"), 1000));
+        assert!(has_desktop(&line("@/tmp/.X11-unix/X0"), 1000));
+        for other in ["/run/user/1000/bus", "/run/user/100/wayland-0", "/run/user/10000/wayland-0", ""] {
+            assert!(!has_desktop(&line(other), 1000), "{other}");
+        }
     }
 
     #[test]

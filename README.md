@@ -461,7 +461,7 @@ The camera starts only after **Allow**. `sudo` asks for the password, without a 
 if you decline, close the notification or do not answer within 20 seconds, and also
 if it cannot be shown. It needs a desktop session and `/usr/bin/notify-send`
 (`libnotify`). If you use a text console while your desktop is open too, the question
-appears on the desktop. After a mistyped
+appears on the desktop. Ctrl+C in the terminal takes the question back. After a mistyped
 password `sudo` starts over, and asks again.
 
 This is for requests that you did not notice. **It does not stop malware that already
@@ -477,6 +477,10 @@ again, for example for 5 minutes:
 echo 'Defaults timestamp_timeout=5' | sudo install -m 0440 /dev/stdin /etc/sudoers.d/face-auth-timeout
 sudo visudo -c   # must report no errors
 ```
+
+Without that memory, `sudo -n` always fails for an account that needs a password.
+Scripts that run `sudo -v` once and rely on it later, such as some AUR helpers, ask
+again at each `sudo` or stop.
 
 `deploy.sh` and `uninstall.sh` leave the file alone once you have changed it.
 Otherwise the uninstaller removes it.
