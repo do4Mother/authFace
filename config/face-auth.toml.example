@@ -72,10 +72,13 @@ scan_duration_ms = 5000
 # speed for CPU.
 scan_interval_ms = 0
 
-# Check for a solid face: "off" (default) or "log".
+# Head turn check, against flat photos: "off" (default), "log" or "on".
 #
-# This does NOT protect against photos yet. With "log", the lock screen unlocks as
-# usual, and the camera and its infrared light then stay on for up to 5 seconds. The
-# journal says how far your nose moved relative to your eyes and mouth, and whether
-# a future check would have accepted that. Numbers only, no pictures.
+# "on": besides matching, your head has to turn slightly, at the lock screen, for sudo
+# and at login. This makes photos harder to use, not impossible. Try "log" first, and
+# read "Head turn check" in the README.
+#
+# "log": lets you in as with "off", so it does NOT protect. After an unlock at the
+# lock screen, the camera and its infrared light stay on for up to 5 seconds, and the
+# journal says whether "on" would have let you in. Numbers only, no pictures.
 # liveness = "log"

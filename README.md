@@ -649,8 +649,9 @@ sleep and switching users.
 
 - **The screen can unlock again right after you lock it.** If you are still in
   front of the camera, moving the mouse is enough. Lock it as you leave.
-- **Someone who fools the camera gets in**, as with `sudo` and login. There is no
-  liveness detection: see [Known limitations](#known-limitations).
+- **Someone who fools the camera gets in**, as with `sudo` and login. The
+  [head turn check](#head-turn-check) makes that harder, but is off by default. See
+  [Known limitations](#known-limitations).
 
 **A fingerprint reader cannot unlock the screen at the same time.** If fingerprint
 software (`fprintd`) is installed, `deploy.sh` does not set up face unlock here, and
@@ -902,7 +903,8 @@ After 5 scans in a row that saw a face but no match, faces are refused and the c
 stays off until 10 minutes after the last failure. Your password works throughout.
 The lock screen, login managers and `sudo` share one count per account. A scan that
 sees no face does not count, but one that is cancelled after a wrong face does. A
-match or a restart clears the count, a password does not. To clear it by hand:
+match or a restart clears the count, a password does not. With the
+[head turn check](#head-turn-check) on, only a match with a turned head clears it. To clear it by hand:
 
 ```bash
 sudo rm /run/face-auth/<user>.failures
@@ -910,22 +912,33 @@ sudo rm /run/face-auth/<user>.failures
 
 `face-auth --verify` is neither limited nor counted.
 
-### Trying out the head movement check
+### Head turn check
 
 A nose shifts relative to the eyes and mouth when a head turns, but hardly on a flat
-photo. authFace can measure this, to find out whether it could become a check against
-photos. **It does not protect against anything yet.** To collect measurements, set
-this in `/etc/face-auth.toml`:
+photo. authFace can ask for that turn, so that a flat infrared photo of you is not
+enough. Set `liveness` in `/etc/face-auth.toml`:
 
-```toml
-liveness = "log"
-```
+| Value | Effect |
+|---|---|
+| `"off"` (default) | A matching face is enough |
+| `"log"` | The same, and the journal says whether `"on"` would have let you in |
+| `"on"` | Your face has to match and your head has to turn |
 
-The KDE lock screen then unlocks as usual, and the camera and its infrared light stay
-on for up to 5 seconds more, or until the movement is enough. If you lock the screen
-again or run `sudo` within that time, the measurement stops and hands over the camera.
-The settings app and `face-enroll` do not ask for it: they find the camera in use
-until the time is over. `sudo` and login managers are not measured. To see the results:
+**It makes photos harder to use, not impossible.** These can still pass:
+
+- one photo that is bent and tilted, or held very close
+- several photos from slightly different sides, switched quickly
+- a 3D mask
+
+By calculation, a flat photo 30 cm away or further reaches at most half the pass mark
+when it is tilted up to 45 degrees. No real infrared print has been tried.
+
+**Try it with `"log"` first.** The KDE lock screen unlocks as usual, and the camera and
+its infrared light stay on for up to 5 seconds more, or until the movement is enough. If
+you lock the screen again or run `sudo` within that time, the measurement stops and hands
+over the camera. The settings app and `face-enroll` do not ask for it: they find the
+camera in use until the time is over. `sudo` and login managers are not measured. Turn
+your head slowly and only a little while unlocking, for some days. To see the results:
 
 ```bash
 sudo journalctl -u 'face-auth@*' | grep "movement check"
@@ -935,9 +948,20 @@ They are numbers only; no picture is kept. INCOMPLETE means that the measurement
 cut short, which says nothing about the check. It ends once the pass mark is reached,
 so the results cannot show whether you would also reach a higher one.
 
-By calculation, a flat photo 30 cm away or further reaches at most half the pass mark
-when it is tilted up to 45 degrees. A strongly bent and tilted one, a very close one,
-and several photos shown in turn can pass. No real infrared print has been tried.
+**With `"on"`:**
+
+- It holds for the lock screen, `sudo` and login managers, and for testing your face.
+- Turn your head slowly and only a little, to one side and back. Nothing on the lock
+  screen tells you to, and KDE still shows its fingerprint text.
+- Unlocking took about 3 seconds in a trial with one person, instead of about 1.
+- A scan may go on until 8 seconds from its start while it sees your face. The camera
+  goes off as soon as the scan ends.
+- A face that matches without turning counts as a failed scan after 3 seconds, even if
+  you then type your password. Forget to turn in 5 scans in a row, and faces are refused
+  for 10 minutes. Only a scan with a turned head clears the count.
+
+If it gets in your way, your password always works. Set `"log"` or `"off"` to go back; it
+applies from the next scan.
 
 ### Which camera will it use?
 
@@ -996,9 +1020,11 @@ A user config may only make matching *stricter*. To loosen it, lower
 
 ### Known limitations
 
-- **IR-only, no liveness detection:** an IR camera resists casual photo
+- **IR-only, no depth check:** an IR camera resists casual photo
   spoofing, but there is no structured-light or dot-projection depth check.
-  A high-quality IR-visible print or a 3D mask may bypass verification. This is
+  A high-quality IR-visible print or a 3D mask may bypass verification. The
+  [head turn check](#head-turn-check), off by default, makes a flat print harder to
+  use, but bent or quickly switched ones can still pass. This is
   the main residual risk and it is inherent to the approach — treat face unlock
   as a convenience over a password you still have, not as a stronger factor.
 - **The camera check trusts the firmware and the case.** A camera is accepted if the

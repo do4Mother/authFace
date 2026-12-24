@@ -29,7 +29,7 @@ pub enum Liveness {
     Off,
     /// Measure after an unlock at the lock screen, and write it to the log.
     Log,
-    /// Refused by [`FaceAuthConfig::validate`] until it exists.
+    /// Let nobody in whose head has not turned.
     On,
 }
 
@@ -226,9 +226,6 @@ impl FaceAuthConfig {
         if !self.embeddings_dir().is_absolute() {
             bail!("embeddings_dir must be an absolute path");
         }
-        if self.liveness() == Liveness::On {
-            bail!("liveness = \"on\" is not available yet; use \"off\" or \"log\"");
-        }
         Ok(())
     }
 
@@ -408,9 +405,7 @@ mod tests {
         assert_eq!(read("threshold = 0.7").unwrap().liveness(), Liveness::Off);
         assert_eq!(read("liveness = \"off\"").unwrap().liveness(), Liveness::Off);
         assert_eq!(read("liveness = \"log\"").unwrap().liveness(), Liveness::Log);
-        // Nobody may believe that they are protected.
-        let error = read("liveness = \"on\"").unwrap_err().to_string();
-        assert!(error.contains("not available yet"), "{error}");
+        assert_eq!(read("liveness = \"on\"").unwrap().liveness(), Liveness::On);
         for other in ["\"yes\"", "\"\"", "true", "1"] {
             assert!(read(&format!("liveness = {other}")).is_err(), "{other}");
         }
@@ -429,7 +424,13 @@ mod tests {
 
     #[test]
     fn user_overlay_cannot_change_liveness() {
-        for (system, user) in [(None, Liveness::Log), (Some(Liveness::Log), Liveness::Off)] {
+        for (system, user) in [
+            (None, Liveness::Log),
+            (None, Liveness::On),
+            (Some(Liveness::Log), Liveness::Off),
+            (Some(Liveness::On), Liveness::Off),
+            (Some(Liveness::On), Liveness::Log),
+        ] {
             let mut cfg = FaceAuthConfig { liveness: system, ..FaceAuthConfig::default() };
             let before = cfg.liveness();
             cfg.apply_user_overlay(&FaceAuthConfig {

@@ -39,11 +39,14 @@ with a security pass over the whole tree.
   The pause has been tested automatically, but not yet with another person at the
   lock screen.
 
-- **A head movement check can be measured, but does not protect yet.** With
-  `liveness = "log"` in `/etc/face-auth.toml`, the journal says after each unlock at
-  the KDE lock screen whether the user's nose moved like that of a solid face. The
-  camera stays on for up to 5 seconds after the unlock. Who is let in does not change.
-  Off by default.
+- **A head turn can be required, against flat photos.** With `liveness = "on"` in
+  `/etc/face-auth.toml`, a matching face is let in only once the nose has moved like
+  that of a solid, turning head. It holds for the lock screen, `sudo` and login. A
+  photo no longer clears the count of failed scans, and counts as one after 3 seconds.
+  **This is not proof against photos:** a bent one, or several switched quickly, can
+  pass, and no real infrared print has been tried. With `"log"` nothing is required,
+  and the journal says after each unlock at the KDE lock screen whether it would have
+  passed; the camera then stays on for up to 5 seconds. Off by default.
 
 Three issues combined into a local privilege escalation on a deployed system.
 

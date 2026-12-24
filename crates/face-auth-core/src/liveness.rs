@@ -3,7 +3,8 @@
 //! A nose sticks out, so it shifts relative to the eyes and the mouth when the
 //! head turns. On a flat picture it stays where it is.
 //!
-//! For now this only measures: nothing here decides who is let in.
+//! With `liveness = "on"` nobody is let in without it. That makes photos harder to
+//! use, not impossible: see [`Movement`].
 
 use crate::align::Landmarks;
 use std::time::Duration;
@@ -25,8 +26,8 @@ const MAX_STEP: f32 = 0.15;
 ///
 /// Only an unbroken run of pictures counts, so that somebody else's moving head
 /// does not. Swapping two photos taken from very different sides does not count
-/// either, but photos with smaller steps between them can still pass. That has to
-/// be solved before anybody is refused or let in by this.
+/// either, but photos with smaller steps between them can still pass, and so can one
+/// photo that is bent and tilted. Both are known and accepted.
 #[derive(Debug, Default)]
 pub struct Movement {
     run: Vec<Sample>,
