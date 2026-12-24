@@ -16,6 +16,7 @@ const results = {
     "registered": "Your face is registered",
     "match": "This is you",
     "no-match": "Not recognised. Try again, or register your face again.",
+    "not-turned": "This is you, but your head did not turn enough. Try again and turn it slightly from side to side.",
     "someone-else": "This does not look like the same face. Start again.",
     "not-the-saved-face": "This does not look like the registered face. Register again instead.",
     "too-many-looks": "There is no room for another look. Register again instead.",

@@ -110,7 +110,8 @@ fn fail_setup(msg: &str) -> ! {
 }
 
 /// Interactive verification against a stored template. Prints a human-readable
-/// result and exits 0 on a match, 1 on no match, 2 if it could not scan.
+/// result and exits 0 on a match, 1 on no match, 2 if it could not scan, and 3 if
+/// the face matched but the head did not turn enough.
 fn run_verify(name: &str) -> ! {
     if unsafe { libc::geteuid() } != 0 {
         eprintln!("--verify reads root-owned templates; re-run with sudo or pkexec");
@@ -144,7 +145,11 @@ fn run_verify(name: &str) -> ! {
             println!("match");
             std::process::exit(0);
         }
-        Ok(Outcome::NoMatch | Outcome::NotTurned { .. } | Outcome::Stopped) => {
+        Ok(Outcome::NotTurned { .. }) => {
+            println!("face recognised, but the head did not turn enough");
+            std::process::exit(3);
+        }
+        Ok(Outcome::NoMatch | Outcome::Stopped) => {
             println!("no match");
             std::process::exit(1);
         }
@@ -237,7 +242,14 @@ fn main() {
             write_status(&info, STATUS_OK);
             std::process::exit(0);
         }
-        Ok(Outcome::NoMatch | Outcome::NotTurned { .. } | Outcome::Stopped) => {
+        Ok(Outcome::NotTurned { .. }) => {
+            write_status(&info, STATUS_FAIL);
+            fail_auth(&format!(
+                "face recognised for '{}', but the head did not turn enough",
+                info.name
+            ));
+        }
+        Ok(Outcome::NoMatch | Outcome::Stopped) => {
             write_status(&info, STATUS_FAIL);
             fail_auth(&format!("face not recognised for '{}'", info.name));
         }

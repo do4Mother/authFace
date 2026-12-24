@@ -350,6 +350,9 @@ impl PrivilegedAction {
         match (self, code) {
             (PrivilegedAction::Test, 0) => "Face matched".to_string(),
             (PrivilegedAction::Test, 1) => "No match — face not recognised".to_string(),
+            (PrivilegedAction::Test, 3) => {
+                "Face recognised, but the head did not turn enough".to_string()
+            }
             (PrivilegedAction::Enroll, 0) => format!("Enrolled {ENROLL_FRAMES} frames"),
             (PrivilegedAction::Improve, 0) => "Added new captures".to_string(),
             // 126 and 127 are pkexec's "declined" and "not found".
@@ -527,6 +530,16 @@ fn is_assignment_of(line: &str, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_says_that_the_head_did_not_turn() {
+        use std::os::unix::process::ExitStatusExt;
+        let text = |code| {
+            PrivilegedAction::Test.describe(std::process::ExitStatus::from_raw(code << 8), "")
+        };
+        assert_eq!(text(3), "Face recognised, but the head did not turn enough");
+        assert_eq!(text(1), "No match — face not recognised");
+    }
 
     #[test]
     fn matches_only_the_exact_key() {

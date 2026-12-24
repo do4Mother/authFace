@@ -87,6 +87,11 @@ TestCase {
         verify(says(Texts.result("no-match")));
         verify(!page.good);
         click("Test");
+        setup.finishWith("not-turned");
+        verify(says(Texts.result("not-turned")));
+        verify(Texts.result("not-turned") !== Texts.other);
+        verify(!page.good);
+        click("Test");
         click("Cancel");
         compare(setup.calls.slice(-1), ["stop"]);
         compare(page.message, "");

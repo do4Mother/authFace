@@ -112,7 +112,8 @@ fn session<W: Write>(word: &str, user: &UserInfo, page: &mut Page<W>) -> Result<
         let outcome = auth.authenticate_scan_until(&user.name, window, pause, &|| page.gone())?;
         return Ok(match outcome {
             Outcome::Match => "match",
-            Outcome::NoMatch | Outcome::NotTurned { .. } => "no-match",
+            Outcome::NoMatch => "no-match",
+            Outcome::NotTurned { .. } => "not-turned",
             Outcome::Stopped => page.why_gone(),
         });
     }
